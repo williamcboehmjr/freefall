@@ -143,6 +143,128 @@ def display_for_hwnd(hwnd: int) -> DisplayGeometry | None:
     return best_d
 
 
+_IGNORE_WINDOW_CLASSES = frozenset({"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"})
+_PREFERRED_CALLOUT_STEMS = ("chrome", "msedge", "firefox", "brave", "opera", "code", "cursor")
+
+
+def foreground_window_rect() -> tuple[int, str, tuple[int, int, int, int] | None, DisplayGeometry | None]:
+    """Return (hwnd, title, (l, t, r, b), DisplayGeometry) for the active non-Freefall window."""
+    own_pid = os.getpid()
+    try:
+        fg = int(win32gui.GetForegroundWindow() or 0)
+        if fg and win32gui.IsWindowVisible(fg) and not win32gui.IsIconic(fg):
+            _, pid = win32process.GetWindowThreadProcessId(fg)
+            cls = (win32gui.GetClassName(fg) or "").strip()
+            title = (win32gui.GetWindowText(fg) or "").strip()
+            if pid != own_pid and title and cls not in _IGNORE_WINDOW_CLASSES:
+                ex_style = win32gui.GetWindowLong(fg, win32con.GWL_EXSTYLE)
+                if not (ex_style & win32con.WS_EX_TOOLWINDOW):
+                    l, t, r, b = win32gui.GetWindowRect(fg)
+                    if (r - l) >= 160 and (b - t) >= 120:
+                        return fg, title, (l, t, r, b), display_for_hwnd(fg)
+    except Exception:
+        pass
+
+    # Fallback when Freefall itself is focused: pick top-Z non-Freefall window (preferring browsers/editors)
+    candidates: list[tuple[int, int, int, str, tuple[int, int, int, int], DisplayGeometry | None]] = []
+
+    def _enum(hwnd: int, _extra: Any) -> bool:
+        if not win32gui.IsWindowVisible(hwnd) or win32gui.IsIconic(hwnd):
+            return True
+        ex_style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+        if ex_style & win32con.WS_EX_TOOLWINDOW:
+            return True
+        cls = (win32gui.GetClassName(hwnd) or "").strip()
+        if cls in _IGNORE_WINDOW_CLASSES:
+            return True
+        title = (win32gui.GetWindowText(hwnd) or "").strip()
+        if not title:
+            return True
+        try:
+            _, pid = win32process.GetWindowThreadProcessId(hwnd)
+            if pid == own_pid:
+                return True
+            l, t, r, b = win32gui.GetWindowRect(hwnd)
+        except Exception:
+            return True
+        if (r - l) < 160 or (b - t) < 120:
+            return True
+        stem = _proc_exe_stem(pid)
+        pref = 0 if stem in _PREFERRED_CALLOUT_STEMS else 1
+        candidates.append((pref, len(candidates), hwnd, title, (l, t, r, b), display_for_hwnd(hwnd)))
+        return True
+
+    try:
+        win32gui.EnumWindows(_enum, None)
+    except Exception:
+        pass
+    if not candidates:
+        return 0, "", None, None
+    candidates.sort(key=lambda c: (c[0], c[1]))
+    _pref, _idx, hwnd, title, rect, disp = candidates[0]
+    return hwnd, title, rect, disp
+
+
+def choose_callout_anchor(
+    card_w: int,
+    card_h: int,
+    target_xy: tuple[float, float] | None = None,
+    window_rect: tuple[int, int, int, int] | None = None,
+    display: DisplayGeometry | None = None,
+) -> tuple[int, int, tuple[float, float] | None]:
+    """Compute (card_x, card_y, pointer_xy) on the target monitor, placed right beside target/window."""
+    displays = list_displays()
+    disp = display
+    if disp is None and target_xy is not None and displays:
+        disp = display_at(target_xy[0], target_xy[1], displays)
+    if disp is None and displays:
+        disp = next((d for d in displays if d.is_main), displays[0])
+    if disp is None:
+        return 60, 72, target_xy
+
+    mon_l = int(round(disp.x))
+    mon_t = int(round(disp.y))
+    mon_r = mon_l + int(round(disp.width_pt))
+    mon_b = mon_t + int(round(disp.height_pt))
+
+    def _clamp_x(val: int) -> int:
+        hi = max(mon_l + 12, mon_r - card_w - 12)
+        return max(mon_l + 12, min(int(val), hi))
+
+    def _clamp_y(val: int) -> int:
+        hi = max(mon_t + 12, mon_b - card_h - 48)
+        return max(mon_t + 12, min(int(val), hi))
+
+    pointer_xy: tuple[float, float] | None = None
+    if target_xy is not None:
+        tx, ty = float(target_xy[0]), float(target_xy[1])
+        px = int(round(tx + 30.0))
+        if px + card_w > mon_r - 12:
+            px = int(round(tx - card_w - 30.0))
+        py = int(round(ty - 32.0))
+        pointer_xy = (tx, ty)
+    elif window_rect is not None:
+        wl, wt, wr, _wb = window_rect
+        py = _clamp_y(wt + 72)
+        anchor_y = float(max(mon_t + 40, min(wt + 120, mon_b - 60)))
+        if wr + 20 + card_w <= mon_r - 16:
+            px = wr + 20
+            pointer_xy = (float(wr), anchor_y)
+        elif wl - 20 - card_w >= mon_l + 16:
+            px = wl - card_w - 20
+            pointer_xy = (float(wl), anchor_y)
+        else:
+            # Maximized/full-width window: dock cleanly near top-right of that monitor
+            px = mon_r - card_w - 28
+            py = mon_t + 72
+            pointer_xy = None
+    else:
+        px = mon_r - card_w - 28
+        py = mon_t + 72
+
+    return _clamp_x(px), _clamp_y(py), pointer_xy
+
+
 def foreground_display() -> tuple[int, str, DisplayGeometry | None]:
     """Return (hwnd, title, DisplayGeometry) of the active non-Freefall foreground window."""
     try:

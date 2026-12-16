@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import math
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Sequence
@@ -11,6 +12,8 @@ from typing import Any, Sequence
 from PySide6.QtCore import QObject, QPointF, QRectF, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
+
+from .win_open import foreground_window_rect
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 GWL_EXSTYLE = -20
@@ -256,22 +259,23 @@ class MonitorOverlay(QWidget):
         mon_w: float,
         mon_h: float,
         accent: QColor | None = None,
+        max_w: float = 420.0,
+        ph: float = 30.0,
     ) -> None:
         tw = fm.horizontalAdvance(text)
-        pw = min(320.0, tw + 20.0)
-        ph = 26.0
+        pw = min(max_w, tw + 24.0)
         px = min(max(8.0, x), mon_w - pw - 8.0)
         py = min(max(8.0, y), mon_h - ph - 8.0)
         rect = QRectF(px, py, pw, ph)
         path = QPainterPath()
-        path.addRoundedRect(rect, 9, 9)
-        painter.fillPath(path, QColor(12, 14, 20, int(232 * fade)))
+        path.addRoundedRect(rect, 10, 10)
+        painter.fillPath(path, QColor(12, 14, 20, int(238 * fade)))
         border = QColor(accent) if accent else QColor(255, 255, 255)
-        border.setAlpha(int((155 if accent else 50) * fade))
-        painter.setPen(QPen(border, 1.2))
+        border.setAlpha(int((165 if accent else 55) * fade))
+        painter.setPen(QPen(border, 1.3))
         painter.drawPath(path)
-        painter.setPen(QColor(244, 245, 248, int(248 * fade)))
-        painter.drawText(rect.adjusted(10, 0, -10, 0), Qt.AlignmentFlag.AlignVCenter, text)
+        painter.setPen(QColor(244, 245, 248, int(250 * fade)))
+        painter.drawText(rect.adjusted(12, 0, -12, 0), Qt.AlignmentFlag.AlignVCenter, text)
 
     def _paint_drawing(
         self,
@@ -431,55 +435,67 @@ class MonitorOverlay(QWidget):
             lx, ly = float(p["x"]) - ox, float(p["y"]) - oy
             if not (-40 <= lx <= mon_w + 40 and -40 <= ly <= mon_h + 40):
                 return
-            self._draw_pill(painter, fm, lx, ly, str(p.get("text", "")), fade, mon_w, mon_h, col)
+            lbl_font = QFont("Segoe UI", 11, QFont.Weight.DemiBold)
+            painter.setFont(lbl_font)
+            lfm = painter.fontMetrics()
+            self._draw_pill(
+                painter, lfm, lx, ly, str(p.get("text", "")), fade, mon_w, mon_h, col, max_w=420.0, ph=30.0
+            )
 
         elif v == "text":
             lx, ly = float(p["x"]) - ox, float(p["y"]) - oy
             if not (-40 <= lx <= mon_w + 40 and -40 <= ly <= mon_h + 40):
                 return
-            txt = str(p.get("text", ""))
-            big = QFont("Segoe UI", 13, QFont.Weight.Bold)
+            txt = re.sub(r"\*\*(.+?)\*\*", r"\1", str(p.get("text", "")))
+            try:
+                pt_size = max(12, int(p.get("size", 20)))
+            except Exception:
+                pt_size = 20
+            big = QFont("Segoe UI", pt_size, QFont.Weight.Bold)
             painter.setFont(big)
-            painter.setPen(QColor(8, 10, 16, int(210 * fade)))
-            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            painter.setPen(QColor(6, 8, 14, int(230 * fade)))
+            for dx, dy in ((-2, 0), (2, 0), (0, -2), (0, 2), (-1, -1), (1, 1), (-1, 1), (1, -1)):
                 painter.drawText(QPointF(lx + dx, ly + dy), txt)
-            painter.setPen(QColor(248, 250, 252, int(250 * fade)))
+            painter.setPen(QColor(248, 250, 252, int(252 * fade)))
             painter.drawText(QPointF(lx, ly), txt)
 
         elif v in ("card", "answer"):
-            txt = str(p.get("text", "")).strip()
+            txt = re.sub(r"\*\*(.+?)\*\*", r"\1", str(p.get("text", "")).strip())
             if not txt:
                 return
-            max_w = 380.0 if v == "answer" else 310.0
-            card_font = QFont("Segoe UI", 10)
+            max_w = 480.0
+            card_font = QFont("Segoe UI", 13)
             painter.setFont(card_font)
             cfm = painter.fontMetrics()
-            bounds = cfm.boundingRect(QRectF(0, 0, max_w - 28, 800).toRect(), Qt.TextFlag.TextWordWrap, txt)
-            cw = min(max_w, max(180.0, bounds.width() + 30.0))
-            ch = min(420.0, bounds.height() + 26.0)
+            bounds = cfm.boundingRect(QRectF(0, 0, max_w - 32, 900).toRect(), Qt.TextFlag.TextWordWrap, txt)
+            cw = min(max_w, max(240.0, bounds.width() + 36.0))
+            ch = min(520.0, bounds.height() + 32.0)
             if "x" in p and "y" in p and p["x"] is not None:
                 lx = float(p["x"]) - ox
                 ly = float(p["y"]) - oy
                 if not (-40 <= lx <= mon_w + 40 and -40 <= ly <= mon_h + 40):
                     return
             else:
-                if ox != 0 or oy != 0:
+                _, _, _wrect, fdisp = foreground_window_rect()
+                target_ox = float(fdisp.x) if fdisp is not None else 0.0
+                target_oy = float(fdisp.y) if fdisp is not None else 0.0
+                if abs(ox - target_ox) > 2.0 or abs(oy - target_oy) > 2.0:
                     return
-                lx = (mon_w - cw) / 2.0
-                ly = 68.0
+                lx = mon_w - cw - 28.0
+                ly = 72.0
             px = min(max(12.0, lx), mon_w - cw - 12.0)
             py = min(max(12.0, ly), mon_h - ch - 12.0)
             rect = QRectF(px, py, cw, ch)
             path = QPainterPath()
-            path.addRoundedRect(rect, 14, 14)
-            painter.fillPath(path, QColor(11, 13, 19, int(238 * fade)))
+            path.addRoundedRect(rect, 15, 15)
+            painter.fillPath(path, QColor(11, 14, 22, int(244 * fade)))
             border = QColor(item.color)
-            border.setAlpha(int(145 * fade))
-            painter.setPen(QPen(border, 1.3))
+            border.setAlpha(int(175 * fade))
+            painter.setPen(QPen(border, 1.5))
             painter.drawPath(path)
-            painter.setPen(QColor(244, 245, 248, int(248 * fade)))
+            painter.setPen(QColor(244, 245, 248, int(252 * fade)))
             painter.drawText(
-                rect.adjusted(14, 12, -14, -12),
+                rect.adjusted(16, 14, -16, -14),
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
                 txt,
             )

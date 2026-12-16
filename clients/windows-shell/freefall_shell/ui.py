@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import html
+import re
+
 from PySide6.QtCore import (
     QEasingCurve,
     QParallelAnimationGroup,
@@ -46,6 +49,7 @@ from PySide6.QtWidgets import (
 from freefall.capture.displays import list_displays
 
 from .settings import AppSettings, list_audio_devices
+from .win_open import choose_callout_anchor, foreground_window_rect
 
 ACCENT_PRESETS = (
     ("Indigo", "#6366F1"),
@@ -1030,7 +1034,7 @@ class ActionPromptCard(QWidget):
         self._question = QLabel("")
         self._question.setWordWrap(True)
         self._question.setStyleSheet(
-            "font-size: 13px; font-weight: 600; color: #F4F5F8; border: none; background: transparent;"
+            "font-size: 15px; font-weight: 600; color: #F4F5F8; border: none; background: transparent;"
         )
         lay.addWidget(self._question)
 
@@ -1044,7 +1048,7 @@ class ActionPromptCard(QWidget):
         lay.addWidget(self._reply)
 
         outer.addWidget(self._card)
-        self.setFixedWidth(352)
+        self.setFixedWidth(420)
         self.set_accent(self._accent)
 
     def set_accent(self, accent_hex: str) -> None:
@@ -1150,7 +1154,339 @@ class ActionPromptCard(QWidget):
 
     def keyPressEvent(self, event) -> None:
         if event.key() == Qt.Key.Key_Escape:
-            self.stop_clicked.emit()
+            self._on_dismiss()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
+def _strip_callout_md(text: str) -> str:
+    return re.sub(r"\*\*(.+?)\*\*", r"\1", (text or "").strip())
+
+
+def _format_callout_html(text: str) -> str:
+    lines: list[str] = []
+    for raw in (text or "").strip().splitlines():
+        esc = html.escape(raw)
+        esc = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", esc)
+        if re.match(r"^\s*[-*]\s+", raw):
+            esc = re.sub(r"^\s*[-*]\s+", "&bull;&nbsp;", esc)
+        lines.append(esc)
+    return "<br/>".join(lines)
+
+
+class ScreenCalloutCard(QWidget):
+    """Large, dynamic dark-glass visual speech, answer & question card anchored near the active window."""
+
+    replied = Signal(str)
+    dismissed = Signal()
+
+    _BADGE_MAP = {
+        "answer": "FREEFALL ANSWER",
+        "speech": "FREEFALL SAYS",
+        "question": "FREEFALL ASKS",
+        "working": "FREEFALL WORKING",
+    }
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self._accent = "#6366F1"
+        self._pinned = False
+        self._sticky = True
+        self._hovered = False
+        self._full_text = ""
+        self._plain_text = ""
+        self._typed_chars = 0
+        self._drag_pos: QPoint | None = None
+
+        self.setStyleSheet(build_qss(self._accent))
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(6, 6, 6, 6)
+
+        self._card = QFrame()
+        self._card.setObjectName("calloutCard")
+
+        lay = QVBoxLayout(self._card)
+        lay.setContentsMargins(16, 13, 16, 14)
+        lay.setSpacing(10)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(7)
+        self._dot = QLabel("●")
+        self._badge = QLabel("FREEFALL ANSWER")
+        self._badge.setStyleSheet(
+            "font-size: 10px; font-weight: 700; letter-spacing: 0.9px; color: #A5B4FC; border: none; background: transparent;"
+        )
+
+        self._pin_btn = QPushButton("📌")
+        self._pin_btn.setCheckable(True)
+        self._pin_btn.setToolTip("Pin card on screen")
+        self._pin_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._pin_btn.setFixedSize(24, 22)
+        self._pin_btn.toggled.connect(self._on_pin_toggled)
+
+        close_btn = QPushButton("✕")
+        close_btn.setToolTip("Dismiss (Esc)")
+        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_btn.setFixedSize(22, 22)
+        close_btn.setStyleSheet(
+            "QPushButton { background: transparent; border: none; color: #8A93AA; font-size: 12px; border-radius: 6px; }"
+            "QPushButton:hover { background: rgba(255,255,255,0.10); color: #F4F5F8; }"
+        )
+        close_btn.clicked.connect(self.dismiss_callout)
+
+        hdr.addWidget(self._dot)
+        hdr.addWidget(self._badge)
+        hdr.addStretch(1)
+        hdr.addWidget(self._pin_btn)
+        hdr.addWidget(close_btn)
+        lay.addLayout(hdr)
+
+        self._body = QLabel("")
+        self._body.setWordWrap(True)
+        self._body.setTextFormat(Qt.TextFormat.RichText)
+        self._body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._body.setStyleSheet(
+            "font-size: 16px; font-weight: 500; color: #F8FAFC; border: none; background: transparent;"
+        )
+        lay.addWidget(self._body)
+
+        self._footer = QWidget()
+        self._footer.setStyleSheet("background: transparent; border: none;")
+        flay = QVBoxLayout(self._footer)
+        flay.setContentsMargins(0, 2, 0, 0)
+        flay.setSpacing(8)
+
+        self._btn_row = QHBoxLayout()
+        self._btn_row.setSpacing(7)
+        flay.addLayout(self._btn_row)
+
+        self._reply = QLineEdit()
+        self._reply.setPlaceholderText("Reply or ask a follow-up…")
+        self._reply.returnPressed.connect(self._on_reply_entered)
+        flay.addWidget(self._reply)
+        lay.addWidget(self._footer)
+
+        outer.addWidget(self._card)
+        self.setFixedWidth(480)
+
+        self._type_timer = QTimer(self)
+        self._type_timer.setInterval(16)
+        self._type_timer.timeout.connect(self._on_type_tick)
+
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.timeout.connect(self._on_auto_hide)
+
+        self.set_accent(self._accent)
+        self._update_pin_style()
+
+    @property
+    def is_pinned(self) -> bool:
+        return self._pinned
+
+    def set_accent(self, accent_hex: str) -> None:
+        self._accent = accent_hex
+        ac, _ = _accent_pair(accent_hex)
+        self.setStyleSheet(build_qss(ac))
+        self._card.setStyleSheet(
+            f"#calloutCard {{ background-color: rgba(11, 14, 22, 246); "
+            f"border: 1.5px solid {_rgba(ac, 0.62)}; border-radius: 16px; }}"
+        )
+        self._dot.setStyleSheet(f"color: {ac}; font-size: 10px; border: none; background: transparent;")
+        self._badge.setStyleSheet(
+            f"font-size: 10px; font-weight: 700; letter-spacing: 0.9px; color: {ac}; border: none; background: transparent;"
+        )
+        self._update_pin_style()
+
+    def _update_pin_style(self) -> None:
+        ac, _ = _accent_pair(self._accent)
+        if self._pinned:
+            self._pin_btn.setStyleSheet(
+                f"QPushButton {{ background: {_rgba(ac, 0.25)}; border: 1px solid {_rgba(ac, 0.6)}; "
+                "color: #F8FAFC; font-size: 11px; border-radius: 6px; }"
+            )
+        else:
+            self._pin_btn.setStyleSheet(
+                "QPushButton { background: transparent; border: none; color: #8A93AA; font-size: 11px; border-radius: 6px; }"
+                "QPushButton:hover { background: rgba(255,255,255,0.10); color: #F4F5F8; }"
+            )
+
+    def _on_pin_toggled(self, checked: bool) -> None:
+        self._pinned = bool(checked)
+        self._update_pin_style()
+        if self._pinned:
+            self._hide_timer.stop()
+        elif not self._sticky and not self._hovered and self.isVisible():
+            self._hide_timer.start(self._auto_hide_ms())
+
+    def _auto_hide_ms(self) -> int:
+        return max(6500, min(18000, len(self._plain_text) * 70))
+
+    def finish_typing(self) -> None:
+        self._type_timer.stop()
+        self._typed_chars = len(self._plain_text)
+        self._body.setText(_format_callout_html(self._full_text))
+
+    def _on_type_tick(self) -> None:
+        if self._typed_chars >= len(self._plain_text):
+            self.finish_typing()
+            return
+        step = max(4, len(self._plain_text) // 32)
+        self._typed_chars = min(len(self._plain_text), self._typed_chars + step)
+        if self._typed_chars >= len(self._plain_text):
+            self.finish_typing()
+        else:
+            partial = html.escape(self._plain_text[: self._typed_chars]).replace("\n", "<br/>")
+            self._body.setText(partial)
+
+    def show_callout(
+        self,
+        text: str,
+        *,
+        kind: str = "answer",
+        options: list[str] | None = None,
+        sticky: bool | None = None,
+        target_xy: tuple[float, float] | None = None,
+        anchor_near_window: bool = True,
+        animate: bool = True,
+    ) -> tuple[int, int, tuple[float, float] | None]:
+        clean = (text or "").strip()
+        if not clean:
+            return self.x(), self.y(), None
+
+        self._type_timer.stop()
+        self._hide_timer.stop()
+        self._full_text = clean
+        self._plain_text = _strip_callout_md(clean)
+        self._badge.setText(self._BADGE_MAP.get(kind, "FREEFALL SAYS"))
+
+        is_sticky = bool(sticky if sticky is not None else (kind in ("answer", "question") or clean.endswith("?")))
+        self._sticky = is_sticky
+
+        while self._btn_row.count():
+            item = self._btn_row.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        show_footer = bool(is_sticky or options)
+        self._footer.setVisible(show_footer)
+        self._reply.clear()
+
+        opts = [str(o).strip() for o in (options or []) if str(o).strip()]
+        if not opts and is_sticky:
+            opts = ["Yes", "No"] if (kind == "question" or clean.endswith("?")) else ["Got it"]
+
+        ac, hov = _accent_pair(self._accent)
+        for idx, opt in enumerate(opts[:4]):
+            btn = QPushButton(opt)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setFixedHeight(28)
+            if idx == 0:
+                btn.setStyleSheet(
+                    f"QPushButton {{ background: {ac}; border: none; border-radius: 8px; padding: 0 13px; color: #FFFFFF; font-size: 12px; font-weight: 600; }}"
+                    f"QPushButton:hover {{ background: {hov}; }}"
+                )
+            else:
+                btn.setStyleSheet(
+                    "QPushButton { background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.14); border-radius: 8px; padding: 0 13px; color: #E2E5EF; font-size: 12px; font-weight: 500; }"
+                    "QPushButton:hover { background: rgba(255,255,255,0.16); }"
+                )
+            if opt.lower() in {"got it", "dismiss", "close", "ok"}:
+                btn.clicked.connect(self.dismiss_callout)
+            else:
+                btn.clicked.connect(lambda _checked=False, ans=opt: self._pick(ans))
+            self._btn_row.addWidget(btn)
+        if opts:
+            self._btn_row.addStretch(1)
+
+        self._body.setMinimumHeight(0)
+        self._body.setText(_format_callout_html(self._full_text))
+        self.adjustSize()
+        self._body.setMinimumHeight(self._body.sizeHint().height())
+        card_w = self.width()
+        card_h = max(120, self.sizeHint().height())
+
+        if anchor_near_window:
+            _, _, wrect, fdisp = foreground_window_rect()
+            px, py, ptr = choose_callout_anchor(card_w, card_h, target_xy=target_xy, window_rect=wrect, display=fdisp)
+        else:
+            px, py, ptr = choose_callout_anchor(card_w, card_h, target_xy=target_xy, window_rect=None, display=None)
+
+        self.move(px, py)
+        if animate and len(self._plain_text) > 12:
+            self._typed_chars = 0
+            self._body.setText("")
+            self._type_timer.start()
+        else:
+            self.finish_typing()
+
+        self.show()
+        self.raise_()
+        if not self._sticky and not self._pinned and not self._hovered:
+            self._hide_timer.start(self._auto_hide_ms())
+        return px, py, ptr
+
+    def _pick(self, answer: str) -> None:
+        self._clear_and_hide()
+        self.replied.emit(answer)
+
+    def _on_reply_entered(self) -> None:
+        txt = self._reply.text().strip()
+        if txt:
+            self._pick(txt)
+
+    def _on_auto_hide(self) -> None:
+        if not self._pinned and not self._sticky and not self._hovered:
+            self.dismiss_callout()
+
+    def _clear_and_hide(self) -> None:
+        self._type_timer.stop()
+        self._hide_timer.stop()
+        if self._pinned:
+            self._pin_btn.setChecked(False)
+        self._pinned = False
+        self.hide()
+
+    def dismiss_callout(self) -> None:
+        self._clear_and_hide()
+        self.dismissed.emit()
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self._hide_timer.stop()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        if not self._pinned and not self._sticky and self.isVisible():
+            self._hide_timer.start(self._auto_hide_ms())
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            if self._type_timer.isActive():
+                self.finish_typing()
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._drag_pos is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+
+    def mouseReleaseEvent(self, _event) -> None:
+        self._drag_pos = None
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Escape:
+            self.dismiss_callout()
             event.accept()
             return
         super().keyPressEvent(event)
@@ -1537,10 +1873,20 @@ class SettingsDialog(QDialog):
         self._app_notes.setChecked(s.app_notes)
         self._overlay = QCheckBox("Enable transparent per-monitor screen overlay")
         self._overlay.setChecked(s.overlay_enabled)
+        self._screen_callouts = QCheckBox("Dynamic on-screen answer & speech callouts")
+        self._screen_callouts.setChecked(s.screen_callouts_enabled)
         self._click_trail = QCheckBox("Show target rings and cursor trail before clicks")
         self._click_trail.setChecked(s.show_click_trail)
 
-        for cb in (self._confirm, self._mcp_drive, self._proactive_ask, self._app_notes, self._overlay, self._click_trail):
+        for cb in (
+            self._confirm,
+            self._mcp_drive,
+            self._proactive_ask,
+            self._app_notes,
+            self._overlay,
+            self._screen_callouts,
+            self._click_trail,
+        ):
             v_saf.insertWidget(v_saf.count() - 1, cb)
 
         self._risk_thr = QDoubleSpinBox()
@@ -1604,6 +1950,7 @@ class SettingsDialog(QDialog):
         self._proactive_ask.setChecked(d.proactive_ask)
         self._app_notes.setChecked(d.app_notes)
         self._overlay.setChecked(d.overlay_enabled)
+        self._screen_callouts.setChecked(d.screen_callouts_enabled)
         self._click_trail.setChecked(d.show_click_trail)
         self._risk_thr.setValue(d.risk_threshold)
         self._draw_dur.setValue(d.draw_duration_s)
@@ -1647,6 +1994,7 @@ class SettingsDialog(QDialog):
             proactive_ask=self._proactive_ask.isChecked(),
             app_notes=self._app_notes.isChecked(),
             overlay_enabled=self._overlay.isChecked(),
+            screen_callouts_enabled=self._screen_callouts.isChecked(),
             show_click_trail=self._click_trail.isChecked(),
             accent_color=str(self._accent_box.currentData() or "#6366F1"),
             draw_duration_s=float(self._draw_dur.value()),

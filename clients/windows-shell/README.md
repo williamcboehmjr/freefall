@@ -14,8 +14,9 @@ A minimal, dark-glass **PySide6** desktop shell around **Freefall** (`freefall.l
   - Persistent `gemini-4-live` WebSocket streaming 24 kHz mic audio and change-gated screen frames (`mss`), with dynamic `Display 0` (follow-cursor monitor switching), interruptible 24 kHz voice talkback, instant barge-in, and full session logging to `runs/live-*.jsonl`.
   - **Cost & Token Guardrails**: Local mic silence gate (drops quiet-room audio chunks before streaming while preserving a 1.2s trailing VAD hangover), activity-gated Live video streaming (`pause_idle_frames` pauses idle/keepalive frames until speech or tools resume), configurable auto-idle Live sleep (`live_idle_timeout_min = 5` default), and live header token/cost counter (`usageMetadata`).
   - **`ask` & `watch` tools**: Renders interactive on-screen **`FREEFALL ASKS`** prompt cards next to highlighted targets before external/irreversible actions, and pauses/resumes on screen diffs for turn-based workflows.
-- **Per-Monitor Screen Canvas (`freefall_shell/overlay.py`)**:
-  - Click-through `QPainter` overlays spanning all monitors supporting freehand Bezier strokes (`stroke`/`pen`/`marker`), circles, arrows, boxes, step badges, labels, target click rings, cursor trails, and a toggleable user **`Pen`** mode.
+- **Per-Monitor Screen Canvas & Dynamic Callouts (`freefall_shell/overlay.py`, `ui.py`, `win_open.py`)**:
+  - Click-through `QPainter` overlays spanning all monitors supporting smooth freehand Bezier strokes (`stroke`/`pen`/`marker`), circles, arrows, boxes, step badges, crisp 20 pt labels/text, target click rings, cursor trails, and a toggleable user **`Pen`** mode.
+  - **`ScreenCalloutCard`** renders large (16 px rich-text) dark-glass answers, spoken replies, and follow-up questions with a typewriter reveal right beside the active browser/app window (`foreground_window_rect()` + `choose_callout_anchor()`) plus an overlay arrow pointing at the target, across Live, GUI Runner, CLI, and MCP runs—with Pin, quick-reply pills, inline reply box, and sticky-until-answered or hover-paused auto-hide behavior.
 - **Hardened Control Loop, Repair & Dynamic Budgets (`freefall_shell/smart_brain.py`, `decisions.py`, `cli_run.py`)**:
   - `RepairingLineParser` and `SmartBrainMixin` repair truncated/malformed commands (`click X Y` → `click X Y left`, `wait` → `wait 1000`, dangling quotes), retry empty turns once instead of wasting a full turn cycle, block identical-frame duplicate clicks (`<= 14 px`), and default across all entry points to fast `gemini:gemini-4-hydrogen` (`1024px`, `jpeg_quality=68`, `max_tokens=2048`).
   - `GeminiDecider` integrates the Google **Gemini Decisions API (`gemini-decision-1`)** to dynamically size initial turn budgets (`16–36`) and evaluate mid-run progress / stuck states, while `verifier.py` guarantees a screenshot-grounded answer or explicit partial progress summary (never an empty result).
@@ -61,7 +62,7 @@ clients/windows-shell/
     ├── serve_brain.py  # SmartSession Brain server entrypoint for MCP & WS clients
     ├── settings.py     # Persistent AppSettings, freefall.toml & audio devices
     ├── smart_brain.py  # RepairingLineParser, duplicate guards & SmartBrain/Session
-    ├── ui.py           # StatusPill, FreefallPanel, ActionPromptCard, SettingsDialog
+    ├── ui.py           # StatusPill, FreefallPanel, ActionPromptCard, ScreenCalloutCard, SettingsDialog
     ├── uia.py          # Windows UI Automation (UIAutomationCore.dll) STA provider
     ├── verifier.py     # Checklist decomposition, screen Q&A & partial progress reports
     ├── voice.py        # Gemini Live talkback helper for planner runs

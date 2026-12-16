@@ -66,6 +66,7 @@ class AppSettings:
     proactive_ask: bool = True
     app_notes: bool = True
     overlay_enabled: bool = True
+    screen_callouts_enabled: bool = True
     show_click_trail: bool = True
     accent_color: str = "#6366F1"
     draw_duration_s: float = 6.5

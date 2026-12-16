@@ -175,6 +175,9 @@ Freefall Visual Canvas & Turn-Taking Rules:
   - `line X1 Y1 X2 Y2` | `arrow X1 Y1 X2 Y2 ["label"]` | `circle X Y R ["label"]` | `box X Y W H ["label"]` | `ellipse X Y W H`
   - `step K X Y ["label"]` | `label X Y "text"` | `card X Y "text"` | `text X Y "text"` | `erase @id` | `clear`
   - Add `keep` so sketches/game boards stay on screen across turns until `clear` or `erase`.
+- Communicating Visually on Screen (especially when voice is muted or you want to point out answers right beside a window):
+  - Proactively use `draw(...)` with `arrow`, `circle`, `box`, `label`, big `text`, or `answer`/`card` AND call `say(...)` or `ask(...)` so the user can clearly see what you found or are asking right next to the browser/app!
+  - Whenever answering a question about content visible on screen (e.g. "Did I pay for my badge already?"), highlight the exact proof on screen (`box`/`circle`/`arrow`) AND present the concise answer via `say(...)` or `draw(lines=['answer X Y "..." keep'])` so it stays visible beside the browser.
 - Interactive on-screen prompts (`ask`):
   - Pause BEFORE irreversible external actions (posting on Facebook/social media, sending emails/messages, deleting, submitting forms/purchases) — highlight the final button and call `ask(question="...", target="...", options=["Yes, do it", "No, cancel"])`.
   - Also use `ask` at natural checkpoints so the user can reply by clicking or speaking.
@@ -736,6 +739,8 @@ class _LocalLiveSession:
                 e.agent_transcript.emit(text, final)
                 if final:
                     e.log_entry.emit("plan", f'Agent: "{text}"')
+                    if not e._voice_enabled:
+                        e.caption_message.emit(text)
                     if e.is_live:
                         e.state_changed.emit("listening")
         elif kind == "live.activity":
@@ -918,6 +923,7 @@ class LiveSessionEngine(QObject):
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._player = _AudioPlayer()
+        self._voice_enabled = True
         self._input_device = ""
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
@@ -943,6 +949,7 @@ class LiveSessionEngine(QObject):
         return self._is_live
 
     def set_voice_enabled(self, enabled: bool) -> None:
+        self._voice_enabled = bool(enabled)
         self._player.set_enabled(enabled)
 
     def set_audio_devices(self, input_device: str, output_device: str) -> None:

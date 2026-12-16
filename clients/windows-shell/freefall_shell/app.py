@@ -26,6 +26,7 @@ from .ui import (
     ActionPromptCard,
     CaptionToast,
     FreefallPanel,
+    ScreenCalloutCard,
     SettingsDialog,
     StatusPill,
     TrayController,
@@ -95,6 +96,7 @@ class FreefallShell(QObject):
         self.pill = StatusPill()
         self.panel = FreefallPanel()
         self.prompt_card = ActionPromptCard()
+        self.callout = ScreenCalloutCard()
         self.caption = CaptionToast()
         self.overlay = ScreenOverlayManager()
         self.live = LiveSessionEngine()
@@ -127,6 +129,7 @@ class FreefallShell(QObject):
             "last_cmd": "",
             "last_ask": "",
             "last_watch": "",
+            "last_callout": "",
             "uia_hits": 0,
             "vision_hits": 0,
             "instant_hits": 0,
@@ -158,6 +161,8 @@ class FreefallShell(QObject):
                 status_fn=lambda: {
                     **self._status_snapshot,
                     **self.live.audio_gate_stats(),
+                    "callout_visible": self.callout.isVisible(),
+                    "callout_pos": [self.callout.x(), self.callout.y()] if self.callout.isVisible() else None,
                     "live_log_path": self.live._last_log_path or self._status_snapshot["live_log_path"],
                 },
                 parent=self,
@@ -194,6 +199,7 @@ class FreefallShell(QObject):
         self.pill.set_accent(s.accent_color)
         self.panel.set_accent(s.accent_color)
         self.prompt_card.set_accent(s.accent_color)
+        self.callout.set_accent(s.accent_color)
         self.caption.set_accent(s.accent_color)
         self.tray.set_accent(s.accent_color)
 
@@ -257,6 +263,8 @@ class FreefallShell(QObject):
         self.live.stop_delegate_requested.connect(self.runner.stop)
 
         self.prompt_card.answered.connect(self._on_prompt_answered)
+        self.callout.replied.connect(self._on_callout_replied)
+        self.callout.dismissed.connect(lambda: self.overlay.add_drawing({"verb": "erase", "id": "callout_arrow"}))
 
         # Turn-based planner runner (delegated multi-step tasks or Planner/Dry-run mode)
         self.runner.state_changed.connect(self._set_state)
@@ -271,6 +279,7 @@ class FreefallShell(QObject):
         self.runs_watcher.transcript_updated.connect(self.panel.set_transcript)
         self.runs_watcher.state_changed.connect(self._set_state)
         self.runs_watcher.screenshot_updated.connect(self.panel.set_screenshot)
+        self.runs_watcher.external_run_done.connect(self._on_external_run_done)
 
         # Consented MCP Brain WebSocket bridge
         self.brain_bridge.log_entry.connect(self.panel.append_log)
@@ -280,6 +289,7 @@ class FreefallShell(QObject):
         self.brain_bridge.draw_command.connect(self._on_draw_command)
         self.brain_bridge.screenshot_updated.connect(self.panel.set_screenshot)
         self.brain_bridge.confirm_requested.connect(self._on_mcp_confirm)
+        self.brain_bridge.callout_requested.connect(self._on_mcp_callout)
 
     def _set_state(self, state: str) -> None:
         self._status_snapshot["state"] = state
@@ -381,7 +391,86 @@ class FreefallShell(QObject):
         else:
             self._on_typed_task(answer)
 
+    def _show_screen_callout(
+        self,
+        text: str,
+        *,
+        kind: str = "answer",
+        options: list[str] | None = None,
+        sticky: bool | None = None,
+        target_xy: tuple[float, float] | None = None,
+    ) -> None:
+        clean = (text or "").strip()
+        if not clean or not getattr(self.settings, "screen_callouts_enabled", True):
+            return
+        self._status_snapshot["last_callout"] = clean
+        self.overlay.add_drawing({"verb": "erase", "id": "callout_arrow"})
+        px, py, ptr = self.callout.show_callout(
+            clean,
+            kind=kind,
+            options=options,
+            sticky=sticky,
+            target_xy=target_xy,
+            anchor_near_window=True,
+            animate=True,
+        )
+        if ptr is not None:
+            is_sticky = bool(sticky if sticky is not None else (kind in ("answer", "question") or clean.endswith("?")))
+            edge_x = float(px + 6) if ptr[0] < px else float(px + self.callout.width() - 6)
+            edge_y = float(py + 56)
+            self.overlay.add_drawing(
+                {
+                    "id": "callout_arrow",
+                    "verb": "arrow",
+                    "keep": is_sticky,
+                    "color": self.settings.accent_color,
+                    "width": 3.0,
+                    "params": {"x1": edge_x, "y1": edge_y, "x2": float(ptr[0]), "y2": float(ptr[1])},
+                }
+            )
+
+    def _on_callout_replied(self, answer: str) -> None:
+        clean = answer.strip()
+        if not clean:
+            return
+        self.overlay.add_drawing({"verb": "erase", "id": "callout_arrow"})
+        self.panel.append_log("task", f'Callout reply: "{clean}"')
+        if self.live.is_live:
+            self.live.send_text(clean)
+        else:
+            self._on_typed_task(clean)
+
+    def _on_external_run_done(self, status: str, summary: str) -> None:
+        clean = (summary or "").strip()
+        if clean:
+            self._show_screen_callout(
+                clean,
+                kind="answer" if status == "done" else "speech",
+                options=["Got it"],
+                sticky=True,
+            )
+
+    def _on_mcp_callout(self, text: str, kind: str, sticky: bool) -> None:
+        self._show_screen_callout(
+            text,
+            kind=kind or "speech",
+            options=["Got it"] if (kind == "answer" or sticky) else None,
+            sticky=bool(sticky),
+        )
+
     def _on_caption(self, text: str) -> None:
+        clean = (text or "").strip()
+        if not clean:
+            return
+        if getattr(self.settings, "screen_callouts_enabled", True):
+            is_q = clean.endswith("?")
+            sticky = is_q or (not bool(self.settings.voice_enabled))
+            self._show_screen_callout(
+                clean,
+                kind="question" if is_q else "speech",
+                sticky=sticky,
+            )
+            return
         self.caption.show_message(text, anchor_x=self.pill.x(), anchor_y=self.pill.y() + self.pill.height() + 4)
 
     def _on_hotkey_pressed(self) -> None:
@@ -458,6 +547,17 @@ class FreefallShell(QObject):
         self._status_snapshot["missing"] = list(missing)
         self.overlay.clear()
 
+        display_msg = (summary or "").strip()
+        if not display_msg and missing:
+            display_msg = "Incomplete steps: " + "; ".join(str(m) for m in missing[:3])
+        if display_msg:
+            self._show_screen_callout(
+                display_msg,
+                kind="answer" if complete else "question",
+                options=["Got it"],
+                sticky=True,
+            )
+
         if self.live.is_live:
             self.live.notify_delegate_finished(summary)
         elif not self._task_queue:
@@ -504,6 +604,7 @@ class FreefallShell(QObject):
         self.brain_bridge.send_stop()
         self._kill_external_cli_runs()
         self.prompt_card.hide()
+        self.callout.dismiss_callout()
         self.caption.hide()
         self.overlay.set_user_draw_mode(False)
         self.overlay.clear()
@@ -614,6 +715,15 @@ class FreefallShell(QObject):
                 self._settings_dlg = None
         elif cmd == "run_task":
             self._start_runner_task(str(obj.get("text", "")))
+        elif cmd == "show_callout":
+            self._show_screen_callout(
+                str(obj.get("text", "")),
+                kind=str(obj.get("kind", "answer")),
+                options=obj.get("options"),
+                sticky=obj.get("sticky"),
+            )
+        elif cmd == "dismiss_callout":
+            self.callout.dismiss_callout()
         elif cmd == "quit":
             self.quit()
 
@@ -624,6 +734,7 @@ class FreefallShell(QObject):
         self.pill.hide()
         self.panel.hide()
         self.prompt_card.hide()
+        self.callout.hide()
         self.caption.hide()
         self.tray.tray.hide()
         self.runner.stop()

@@ -43,6 +43,7 @@ class BrainClientBridge(QObject):
     draw_command = Signal(dict)
     screenshot_updated = Signal(bytes)
     confirm_requested = Signal(str, str)  # confirm_id, summary
+    callout_requested = Signal(str, str, bool)  # text, kind, sticky
 
     def __init__(self, settings: AppSettings, url: str = "ws://127.0.0.1:8765/v1/session", parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -285,12 +286,15 @@ class BrainClientBridge(QObject):
                     last_note = str(notes[-1])
                     self.transcript_updated.emit(last_note)
                     self.log_entry.emit("done" if state == "done" else "warn", f"MCP result: {last_note}")
+                    if state == "done" and last_note.strip():
+                        self.callout_requested.emit(last_note.strip(), "answer", True)
                 self.state_changed.emit("idle")
 
         elif typ == "say":
             txt = str(d.get("text") or "").strip()
             if txt:
                 self.log_entry.emit("plan", f'MCP say: "{txt}"')
+                self.callout_requested.emit(txt, "speech", not bool(getattr(self._settings, "voice_enabled", True)))
 
         elif typ == "error":
             msg = str(d.get("message") or "").strip()
