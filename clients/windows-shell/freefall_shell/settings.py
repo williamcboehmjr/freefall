@@ -49,6 +49,8 @@ class AppSettings:
     # Voice & Audio
     voice_enabled: bool = True
     live_silence_ms: int = 300
+    mic_silence_gate: bool = True
+    live_idle_timeout_min: int = 5
     stt_language: str = ""
     input_device: str = ""
     output_device: str = ""

@@ -599,6 +599,13 @@ class FreefallPanel(QWidget):
             "border-radius: 9px; padding: 2px 8px; font-size: 10px; font-weight: 700; color: #9BA3B8;"
         )
 
+        self._tok_badge = QLabel("")
+        self._tok_badge.setStyleSheet(
+            "background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.08); "
+            "border-radius: 8px; padding: 2px 6px; font-size: 9px; font-weight: 600; color: #8A93AA;"
+        )
+        self._tok_badge.hide()
+
         self._model_idx = 0
         self._model_btn = QPushButton("Hydrogen")
         self._model_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -646,6 +653,7 @@ class FreefallPanel(QWidget):
 
         hdr.addWidget(title)
         hdr.addWidget(self._state_badge)
+        hdr.addWidget(self._tok_badge)
         hdr.addStretch(1)
         hdr.addWidget(self._model_btn)
         hdr.addWidget(self._stop_btn)
@@ -852,6 +860,21 @@ class FreefallPanel(QWidget):
             f"background: {bg}; border: 1px solid {brd}; "
             f"border-radius: 9px; padding: 2px 8px; font-size: 10px; font-weight: 700; color: {fg};"
         )
+
+    def set_token_usage(self, usage: dict) -> None:
+        total = int(usage.get("total") or 0)
+        if total <= 0:
+            self._tok_badge.hide()
+            return
+        txt = f"{total / 1000:.1f}k tok" if total >= 1000 else f"{total} tok"
+        self._tok_badge.setText(txt)
+        cost = float(usage.get("cost") or 0.0)
+        self._tok_badge.setToolTip(
+            f"Live session: {total:,} tokens (~${cost:.4f})\n"
+            f"In: text {int(usage.get('in_text', 0)):,} · audio {int(usage.get('in_audio', 0)):,} · image {int(usage.get('in_image', 0)):,}\n"
+            f"Out: text {int(usage.get('out_text', 0)):,} · audio {int(usage.get('out_audio', 0)):,}"
+        )
+        self._tok_badge.show()
 
     def set_transcript(self, text: str) -> None:
         self._tx_lbl.setText(text)
@@ -1425,7 +1448,17 @@ class SettingsDialog(QDialog):
         )
         self._voice = QCheckBox("Enable agent voice talkback (Gemini Live audio)")
         self._voice.setChecked(s.voice_enabled)
+        self._silence_gate = QCheckBox("Local mic silence gate (drop silent audio before streaming)")
+        self._silence_gate.setChecked(s.mic_silence_gate)
         v_aud.insertWidget(2, self._voice)
+        v_aud.insertWidget(3, self._silence_gate)
+
+        self._idle_min = QSpinBox()
+        self._idle_min.setRange(0, 120)
+        self._idle_min.setSuffix(" min")
+        self._idle_min.setSpecialValueText("Off")
+        self._idle_min.setValue(int(s.live_idle_timeout_min))
+        f_aud.addRow("Auto-sleep Live after", self._idle_min)
 
         self._silence_ms = QSpinBox()
         self._silence_ms.setRange(150, 1500)
@@ -1520,6 +1553,8 @@ class SettingsDialog(QDialog):
         self._jpeg_q.setValue(d.jpeg_quality)
         self._change_thr.setValue(d.change_threshold)
         self._voice.setChecked(d.voice_enabled)
+        self._silence_gate.setChecked(d.mic_silence_gate)
+        self._idle_min.setValue(d.live_idle_timeout_min)
         self._silence_ms.setValue(d.live_silence_ms)
         self._stt_lang.setText(d.stt_language)
         self._in_dev.setCurrentIndex(0)
@@ -1557,6 +1592,8 @@ class SettingsDialog(QDialog):
             jpeg_quality=int(self._jpeg_q.value()),
             change_threshold=float(self._change_thr.value()),
             voice_enabled=self._voice.isChecked(),
+            mic_silence_gate=self._silence_gate.isChecked(),
+            live_idle_timeout_min=int(self._idle_min.value()),
             live_silence_ms=int(self._silence_ms.value()),
             stt_language=self._stt_lang.text().strip(),
             input_device=str(self._in_dev.currentData() or ""),

@@ -12,6 +12,7 @@ A minimal, dark-glass **PySide6** desktop shell around **Freefall** (`freefall.l
   - Typed instant commands (`open Chrome`, `next tab`, `scroll down 2 pages`, `zoom in`, `press ...`, `again`) execute locally via `freefall.instant` + `WindowsBackend` in **<20 ms** without an LLM roundtrip.
 - **Always-On Freefall Live (`Ctrl+Alt+Space`, `freefall_shell/live_engine.py`)**:
   - Persistent `gemini-4-live` WebSocket streaming 24 kHz mic audio and change-gated screen frames (`mss`), with interruptible 24 kHz voice talkback and instant barge-in.
+  - **Cost & Token Guardrails**: Local mic silence gate (drops quiet-room audio chunks before streaming while preserving a 1.2s trailing VAD hangover), configurable auto-idle Live sleep (`live_idle_timeout_min = 5` default), and live header token/cost counter (`usageMetadata`).
   - **`ask` & `watch` tools**: Renders interactive on-screen **`FREEFALL ASKS`** prompt cards next to highlighted targets before external/irreversible actions, and pauses/resumes on screen diffs for turn-based workflows.
 - **Per-Monitor Screen Canvas (`freefall_shell/overlay.py`)**:
   - Click-through `QPainter` overlays spanning all monitors supporting freehand Bezier strokes (`stroke`/`pen`/`marker`), circles, arrows, boxes, step badges, labels, target click rings, cursor trails, and a toggleable user **`Pen`** mode.

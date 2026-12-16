@@ -121,6 +121,8 @@ class FreefallShell(QObject):
             "instant_hits": 0,
             "last_resolve_via": "",
             "last_resolve_ms": 0.0,
+            "session_tokens": 0,
+            "session_cost": 0.0,
             "complete": None,
             "summary": "",
             "missing": [],
@@ -136,7 +138,11 @@ class FreefallShell(QObject):
         self.panel.fade_show()
 
         self._bridge = (
-            ControlBridge(control_port, status_fn=lambda: dict(self._status_snapshot), parent=self)
+            ControlBridge(
+                control_port,
+                status_fn=lambda: {**self._status_snapshot, **self.live.audio_gate_stats()},
+                parent=self,
+            )
             if control_port
             else None
         )
@@ -164,6 +170,7 @@ class FreefallShell(QObject):
         self.voice.live_model = s.live_model
         self.live.set_voice_enabled(s.voice_enabled)
         self.live.set_audio_devices(s.input_device, s.output_device)
+        self.live.set_guardrails(s.live_idle_timeout_min, s.mic_silence_gate)
 
         self.pill.set_accent(s.accent_color)
         self.panel.set_accent(s.accent_color)
@@ -222,6 +229,7 @@ class FreefallShell(QObject):
         self.live.watch_triggered.connect(self._on_watch_triggered)
         self.live.log_entry.connect(self.panel.append_log)
         self.live.resolve_telemetry.connect(self._on_resolve_telemetry)
+        self.live.usage_updated.connect(self._on_usage_updated)
         self.live.screenshot_updated.connect(self.panel.set_screenshot)
         self.live.delegate_requested.connect(self._start_runner_task)
         self.live.stop_delegate_requested.connect(self.runner.stop)
@@ -298,6 +306,11 @@ class FreefallShell(QObject):
         elif via == "open":
             self._status_snapshot["instant_hits"] = int(self._status_snapshot["instant_hits"]) + 1
             self.panel.append_log("done", f"[Open {ms:.0f} ms] {label}")
+
+    def _on_usage_updated(self, usage: dict) -> None:
+        self._status_snapshot["session_tokens"] = int(usage.get("total") or 0)
+        self._status_snapshot["session_cost"] = round(float(usage.get("cost") or 0.0), 6)
+        self.panel.set_token_usage(usage)
 
     def _on_ask_prompt(self, info: dict) -> None:
         q = str(info.get("question") or "").strip()
@@ -488,6 +501,8 @@ class FreefallShell(QObject):
         elif cmd == "start_live":
             if not self.live.is_live:
                 self.live.start_live(self.settings)
+        elif cmd == "set_idle_timeout_s":
+            self.live._idle_timeout_s = max(0.0, float(obj.get("seconds", 0.0)))
         elif cmd == "stop_live":
             if self.live.is_live:
                 self.live.stop_live()

@@ -304,6 +304,24 @@ class FreefallLiveAgent(LiveAgent):
             asyncio.create_task(self._audio()),
         ]
 
+    async def _on_event(self, ev) -> None:
+        await super()._on_event(ev)
+        if ev.kind in ("transcript_in", "activity", "tool_call", "turn_complete"):
+            self.s.engine.mark_activity()
+        if ev.kind == "usage" and ev.usage:
+            u = self.metrics.usage
+            self.s.engine.usage_updated.emit(
+                {
+                    "in_text": int(u.in_text),
+                    "in_audio": int(u.in_audio),
+                    "in_image": int(u.in_image),
+                    "out_text": int(u.out_text),
+                    "out_audio": int(u.out_audio),
+                    "total": int(u.total()),
+                    "cost": float(u.cost(self.s.settings.live_model)),
+                }
+            )
+
     async def _tool(self, ev) -> None:
         if ev.name not in ("ask", "watch"):
             if ev.name == "act":
@@ -703,6 +721,7 @@ class LiveSessionEngine(QObject):
     watch_triggered = Signal(str)
     log_entry = Signal(str, str)  # kind, text
     resolve_telemetry = Signal(str, float, str)  # via (uia|vision|instant|open), ms, label
+    usage_updated = Signal(dict)  # {in_text, in_audio, in_image, out_text, out_audio, total, cost}
     screenshot_updated = Signal(bytes)
     delegate_requested = Signal(str)
     stop_delegate_requested = Signal()
@@ -721,6 +740,13 @@ class LiveSessionEngine(QObject):
         self._last_scroll: tuple[float, int, int] | None = None
         self._instant_backend = WindowsBackend()
         self._instant_clock = SessionClock()
+        self._last_activity_t = time.monotonic()
+        self._last_speech_t = 0.0
+        self._silence_gate = True
+        self._vad_threshold = 0.008
+        self._idle_timeout_s = 300.0
+        self._sent_chunks = 0
+        self._gated_chunks = 0
 
     @property
     def is_live(self) -> bool:
@@ -744,12 +770,28 @@ class LiveSessionEngine(QObject):
         if muted:
             self.audio_level.emit(0.0)
 
+    def mark_activity(self) -> None:
+        self._last_activity_t = time.monotonic()
+
+    def set_guardrails(self, idle_timeout_min: int, silence_gate: bool) -> None:
+        self._idle_timeout_s = max(0, int(idle_timeout_min)) * 60.0
+        self._silence_gate = bool(silence_gate)
+
+    def audio_gate_stats(self) -> dict[str, int]:
+        return {"sent_chunks": self._sent_chunks, "gated_chunks": self._gated_chunks}
+
     def start_live(self, settings: AppSettings) -> None:
         with self._lock:
             if self._is_live:
                 return
             self._is_live = True
             self._mic_muted = False
+        self._last_activity_t = time.monotonic()
+        self._last_speech_t = 0.0
+        self._sent_chunks = 0
+        self._gated_chunks = 0
+        self.set_guardrails(settings.live_idle_timeout_min, settings.mic_silence_gate)
+        self.usage_updated.emit({"total": 0, "cost": 0.0})
         self._player.set_enabled(settings.voice_enabled)
         self.state_changed.emit("thinking")
         self.log_entry.emit("meta", f"Connecting Live ({settings.live_model} + {settings.grounder})…")
@@ -786,6 +828,7 @@ class LiveSessionEngine(QObject):
         sess = self._session
         if not self._is_live or loop is None or sess is None or sess.live is None:
             return False
+        self.mark_activity()
         self._player.flush()
         self.state_changed.emit("thinking")
         self.log_entry.emit("task", f'Live text: "{text}"')
@@ -934,18 +977,37 @@ class LiveSessionEngine(QObject):
             except Exception:
                 pass
 
+    def process_mic_pcm(self, raw: bytes, now: float | None = None) -> bool:
+        """Compute level and apply local silence gate; returns True if forwarded."""
+        if not raw or len(raw) < 2:
+            return False
+        samples = struct.unpack(f"<{len(raw) // 2}h", raw)
+        sub = samples[::4]
+        rms = math.sqrt(sum(s * s for s in sub) / max(1, len(sub))) / 32768.0
+        self.audio_level.emit(min(1.0, rms * 5.0))
+
+        t_now = time.monotonic() if now is None else float(now)
+        if self._silence_gate:
+            if rms >= self._vad_threshold:
+                self._last_speech_t = t_now
+                self._last_activity_t = t_now
+            elif (t_now - self._last_speech_t) > 1.2:
+                self._gated_chunks += 1
+                return False
+
+        sess = self._session
+        if sess is not None and sess.live is not None:
+            sess.live.feed_audio(raw)
+        self._sent_chunks += 1
+        return True
+
     def _mic_callback(self, indata, _frames, _time_info, _status) -> None:
         if not self._is_live or self._mic_muted:
             return
         sess = self._session
         if sess is None or sess.live is None:
             return
-        raw = bytes(indata)
-        sess.live.feed_audio(raw)
-        if raw:
-            samples = struct.unpack(f"<{len(raw) // 2}h", raw)
-            rms = math.sqrt(sum(s * s for s in samples[::4]) / max(1, len(samples[::4]))) / 32768.0
-            self.audio_level.emit(min(1.0, rms * 5.0))
+        self.process_mic_pcm(bytes(indata))
 
     async def _shutdown_async(self, sess: _LocalLiveSession) -> None:
         await sess.live_stop(notify=False)
@@ -1008,13 +1070,21 @@ class LiveSessionEngine(QObject):
             self.live_state_changed.emit(True, "")
             self.state_changed.emit("listening")
             uia_tag = "UIA ON" if settings.use_uia else "UIA OFF"
-            self.log_entry.emit("done", f"Live connected ({settings.live_model} + {settings.grounder} · {uia_tag})")
+            gate_tag = "MicGate ON" if settings.mic_silence_gate else "MicGate OFF"
+            self.log_entry.emit("done", f"Live connected ({settings.live_model} + {settings.grounder} · {uia_tag} · {gate_tag})")
 
-            # Keep alive until agent closes or stop_live() sets _is_live = False
+            # Keep alive until agent closes, stop_live() sets _is_live = False, or idle timeout expires
             while self._is_live and sess.live is agent:
                 frame = sess.ring.newest()
                 if frame is not None:
                     self.screenshot_updated.emit(frame.jpeg)
+                if self._idle_timeout_s > 0 and (time.monotonic() - self._last_activity_t) >= self._idle_timeout_s:
+                    mins = max(1, round(self._idle_timeout_s / 60.0)) if self._idle_timeout_s >= 60 else 0
+                    label = f"{mins} min" if mins else f"{int(self._idle_timeout_s)}s"
+                    self.log_entry.emit("meta", f"Auto-idle: Live paused after {label} of inactivity (saving tokens)")
+                    self.caption_message.emit(f"Live paused ({label} idle) — press {settings.hotkey} to resume")
+                    self._is_live = False
+                    break
                 await asyncio.sleep(0.6)
         finally:
             await self._shutdown_async(sess)
