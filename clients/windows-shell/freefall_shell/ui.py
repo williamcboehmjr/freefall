@@ -424,6 +424,7 @@ class StatusPill(QWidget):
         self._fade = QPropertyAnimation(self, b"windowOpacity", self)
         self._fade.setDuration(150)
         self._fade.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._fade_hide_connected = False
 
         self._style_mic_btn(False)
         self._style_pen_btn(False)
@@ -436,10 +437,12 @@ class StatusPill(QWidget):
 
     def fade_show(self) -> None:
         self._fade.stop()
-        try:
-            self._fade.finished.disconnect()
-        except Exception:
-            pass
+        if self._fade_hide_connected:
+            try:
+                self._fade.finished.disconnect(self.hide)
+            except Exception:
+                pass
+            self._fade_hide_connected = False
         self.setWindowOpacity(0.0)
         self.show()
         self._fade.setStartValue(0.0)
@@ -450,13 +453,11 @@ class StatusPill(QWidget):
         if not self.isVisible():
             return
         self._fade.stop()
-        try:
-            self._fade.finished.disconnect()
-        except Exception:
-            pass
+        if not self._fade_hide_connected:
+            self._fade.finished.connect(self.hide)
+            self._fade_hide_connected = True
         self._fade.setStartValue(self.windowOpacity())
         self._fade.setEndValue(0.0)
-        self._fade.finished.connect(self.hide)
         self._fade.start()
 
     def _on_pen_click(self) -> None:
@@ -751,6 +752,7 @@ class FreefallPanel(QWidget):
         self._fade = QPropertyAnimation(self, b"windowOpacity", self)
         self._fade.setDuration(160)
         self._fade.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._fade_hide_connected = False
 
         self.set_accent(self._accent)
         self._refit_height()
@@ -801,10 +803,12 @@ class FreefallPanel(QWidget):
 
     def fade_show(self) -> None:
         self._fade.stop()
-        try:
-            self._fade.finished.disconnect()
-        except Exception:
-            pass
+        if self._fade_hide_connected:
+            try:
+                self._fade.finished.disconnect(self.hide)
+            except Exception:
+                pass
+            self._fade_hide_connected = False
         self.setWindowOpacity(0.0)
         self.show()
         self.raise_()
@@ -816,13 +820,11 @@ class FreefallPanel(QWidget):
         if not self.isVisible():
             return
         self._fade.stop()
-        try:
-            self._fade.finished.disconnect()
-        except Exception:
-            pass
+        if not self._fade_hide_connected:
+            self._fade.finished.connect(self.hide)
+            self._fade_hide_connected = True
         self._fade.setStartValue(self.windowOpacity())
         self._fade.setEndValue(0.0)
-        self._fade.finished.connect(self.hide)
         self._fade.start()
 
     def _cycle_model(self) -> None:
@@ -1345,6 +1347,8 @@ class SettingsDialog(QDialog):
         self._use_uia.setChecked(s.use_uia)
         self._instant_cmds = QCheckBox("Enable zero-LLM Instant Commands (open, scroll, tabs, zoom)")
         self._instant_cmds.setChecked(s.instant_commands)
+        self._start_login = QCheckBox("Start Freefall minimized to tray on Windows login")
+        self._start_login.setChecked(s.start_on_login)
 
         v_gen.insertWidget(v_gen.count() - 1, self._ptt)
         v_gen.insertWidget(v_gen.count() - 1, self._show_tx)
@@ -1352,6 +1356,7 @@ class SettingsDialog(QDialog):
         v_gen.insertWidget(v_gen.count() - 1, self._show_prev)
         v_gen.insertWidget(v_gen.count() - 1, self._use_uia)
         v_gen.insertWidget(v_gen.count() - 1, self._instant_cmds)
+        v_gen.insertWidget(v_gen.count() - 1, self._start_login)
         self._stack.addWidget(p_gen)
 
         # 2. Models
@@ -1450,8 +1455,11 @@ class SettingsDialog(QDialog):
         self._voice.setChecked(s.voice_enabled)
         self._silence_gate = QCheckBox("Local mic silence gate (drop silent audio before streaming)")
         self._silence_gate.setChecked(s.mic_silence_gate)
+        self._pause_idle_frames = QCheckBox("Pause screen video stream while idle (saves Live video tokens)")
+        self._pause_idle_frames.setChecked(s.pause_idle_frames)
         v_aud.insertWidget(2, self._voice)
         v_aud.insertWidget(3, self._silence_gate)
+        v_aud.insertWidget(4, self._pause_idle_frames)
 
         self._idle_min = QSpinBox()
         self._idle_min.setRange(0, 120)
@@ -1540,6 +1548,7 @@ class SettingsDialog(QDialog):
         self._show_prev.setChecked(d.show_preview)
         self._use_uia.setChecked(d.use_uia)
         self._instant_cmds.setChecked(d.instant_commands)
+        self._start_login.setChecked(d.start_on_login)
         self._model.setCurrentText(d.provider)
         self._live_model.setCurrentText(d.live_model)
         self._grounder.setCurrentText(d.grounder)
@@ -1554,6 +1563,7 @@ class SettingsDialog(QDialog):
         self._change_thr.setValue(d.change_threshold)
         self._voice.setChecked(d.voice_enabled)
         self._silence_gate.setChecked(d.mic_silence_gate)
+        self._pause_idle_frames.setChecked(d.pause_idle_frames)
         self._idle_min.setValue(d.live_idle_timeout_min)
         self._silence_ms.setValue(d.live_silence_ms)
         self._stt_lang.setText(d.stt_language)
@@ -1579,6 +1589,7 @@ class SettingsDialog(QDialog):
             panel_collapsed=self._settings.panel_collapsed,
             use_uia=self._use_uia.isChecked(),
             instant_commands=self._instant_cmds.isChecked(),
+            start_on_login=self._start_login.isChecked(),
             provider=self._model.currentText().strip() or "gemini:gemini-4-hydrogen",
             live_model=self._live_model.currentText().strip() or "gemini-4-live",
             grounder=self._grounder.currentText().strip() or "gemini:gemini-3.5-flash-lite",
@@ -1593,6 +1604,7 @@ class SettingsDialog(QDialog):
             change_threshold=float(self._change_thr.value()),
             voice_enabled=self._voice.isChecked(),
             mic_silence_gate=self._silence_gate.isChecked(),
+            pause_idle_frames=self._pause_idle_frames.isChecked(),
             live_idle_timeout_min=int(self._idle_min.value()),
             live_silence_ms=int(self._silence_ms.value()),
             stt_language=self._stt_lang.text().strip(),

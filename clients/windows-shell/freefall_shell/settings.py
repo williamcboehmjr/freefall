@@ -15,6 +15,8 @@ SETTINGS_PATH = GUI_DIR / "settings.json"
 FREEFALL_TOML_PATH = GUI_DIR / "freefall.toml"
 _MSI_PYTHON = Path(r"C:\Program Files\Freefall\brain\python\python.exe")
 FREEFALL_PYTHON = _MSI_PYTHON if _MSI_PYTHON.is_file() else Path(sys.executable)
+_RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+_RUN_REG_NAME = "FreefallShell"
 
 
 @dataclass
@@ -29,6 +31,7 @@ class AppSettings:
     panel_collapsed: bool = False
     use_uia: bool = True
     instant_commands: bool = True
+    start_on_login: bool = False
 
     # Models
     provider: str = "gemini:gemini-4-hydrogen"
@@ -50,6 +53,7 @@ class AppSettings:
     voice_enabled: bool = True
     live_silence_ms: int = 300
     mic_silence_gate: bool = True
+    pause_idle_frames: bool = True
     live_idle_timeout_min: int = 5
     stt_language: str = ""
     input_device: str = ""
@@ -166,3 +170,29 @@ def get_gemini_api_key() -> str:
     except Exception:
         pass
     return ""
+
+
+def sync_start_on_login(enabled: bool) -> bool:
+    """Register or remove HKCU Run entry to start Freefall minimized to tray at login."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, _RUN_REG_PATH) as key:
+            if not enabled:
+                try:
+                    winreg.DeleteValue(key, _RUN_REG_NAME)
+                except FileNotFoundError:
+                    pass
+                return True
+            exe = Path(sys.executable)
+            pyw = exe.with_name("pythonw.exe")
+            runner_exe = str(pyw if pyw.is_file() else exe)
+            pkg = GUI_DIR.name
+            root = str(FREEFALL_ROOT)
+            cmd = f'"{runner_exe}" -B -c "import sys; sys.path.insert(0, r\'{root}\'); from {pkg}.app import main; sys.exit(main([\'--minimized\']))"'
+            winreg.SetValueEx(key, _RUN_REG_NAME, 0, winreg.REG_SZ, cmd)
+            return True
+    except Exception:
+        return False

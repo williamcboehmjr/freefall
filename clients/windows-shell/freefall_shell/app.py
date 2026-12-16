@@ -18,7 +18,7 @@ from .hotkeys import HotkeyManager
 from .live_engine import LiveSessionEngine
 from .overlay import ScreenOverlayManager
 from .runner import FreefallRunner
-from .settings import RUNS_DIR, get_gemini_api_key, load_settings, save_settings
+from .settings import RUNS_DIR, get_gemini_api_key, load_settings, save_settings, sync_start_on_login
 from .ui import (
     ActionPromptCard,
     CaptionToast,
@@ -82,7 +82,7 @@ class ControlBridge(QObject):
 
 
 class FreefallShell(QObject):
-    def __init__(self, app: QApplication, control_port: int | None = None) -> None:
+    def __init__(self, app: QApplication, control_port: int | None = None, minimized: bool = False) -> None:
         super().__init__()
         self.app = app
         self.settings = load_settings()
@@ -123,6 +123,7 @@ class FreefallShell(QObject):
             "last_resolve_ms": 0.0,
             "session_tokens": 0,
             "session_cost": 0.0,
+            "live_log_path": "",
             "complete": None,
             "summary": "",
             "missing": [],
@@ -134,13 +135,18 @@ class FreefallShell(QObject):
         self._wire_signals()
 
         self.hotkeys.start()
-        self.pill.fade_show()
-        self.panel.fade_show()
+        if not minimized:
+            self.pill.fade_show()
+            self.panel.fade_show()
 
         self._bridge = (
             ControlBridge(
                 control_port,
-                status_fn=lambda: {**self._status_snapshot, **self.live.audio_gate_stats()},
+                status_fn=lambda: {
+                    **self._status_snapshot,
+                    **self.live.audio_gate_stats(),
+                    "live_log_path": self.live._last_log_path or self._status_snapshot["live_log_path"],
+                },
                 parent=self,
             )
             if control_port
@@ -484,6 +490,7 @@ class FreefallShell(QObject):
         if dlg.exec():
             self.settings = dlg.updated_settings()
             save_settings(self.settings)
+            sync_start_on_login(self.settings.start_on_login)
             self._apply_settings()
             self.panel.apply_section_prefs(self.settings)
             self.panel.append_log("meta", "Settings saved & applied.")
@@ -554,11 +561,12 @@ class FreefallShell(QObject):
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Freefall Dark-Glass GUI Shell")
     parser.add_argument("--control-port", type=int, default=0, help="Optional loopback control port")
+    parser.add_argument("--minimized", action="store_true", help="Start hidden in the system tray")
     args = parser.parse_args(argv)
 
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
-    shell = FreefallShell(app, control_port=args.control_port or None)
+    shell = FreefallShell(app, control_port=args.control_port or None, minimized=args.minimized)
     app.aboutToQuit.connect(shell.hotkeys.stop)
     return app.exec()
 

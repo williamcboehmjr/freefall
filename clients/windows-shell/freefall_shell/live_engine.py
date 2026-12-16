@@ -10,6 +10,7 @@ voice talkback with instant barge-in.
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import queue
 import re
@@ -41,12 +42,12 @@ from freefall.config import Config
 from freefall.decide import get_decider
 from freefall.live import LiveAgent, ProviderGrounder, Resolver, make_backend as make_live_backend
 from freefall.live.agent import LIVE_PROMPT, REF, TOOLS, diff_box
-from freefall.live.resolve import Found
+from freefall.live.resolve import Found, match_ax
 from freefall.safety.killswitch import KillSwitch
 from freefall.tasks import TaskStore
 from freefall.types import Frame, ToolSpec
 
-from .settings import AppSettings, get_gemini_api_key, resolve_audio_device
+from .settings import RUNS_DIR, AppSettings, get_gemini_api_key, resolve_audio_device
 from .uia import WindowsUIAProvider
 from .win_open import open_target
 
@@ -186,8 +187,30 @@ Freefall Visual Canvas & Turn-Taking Rules:
 )
 
 
+_ROLE_HINTS: tuple[tuple[str, set[str]], ...] = (
+    ("button", {"AXButton"}),
+    ("tab", {"AXTab"}),
+    ("link", {"AXLink"}),
+    ("checkbox", {"AXCheckBox"}),
+    ("field", {"AXTextField", "AXComboBox"}),
+    ("input", {"AXTextField", "AXComboBox"}),
+    ("textbox", {"AXTextField", "AXComboBox"}),
+    ("bar", {"AXTextField", "AXComboBox"}),
+    ("menu", {"AXMenuItem", "AXMenuBarItem"}),
+)
+
+
+def _explicit_roles(target: str) -> set[str] | None:
+    role_map = dict(_ROLE_HINTS)
+    toks = re.findall(r"[a-z0-9]+", target.lower())
+    for w in reversed(toks):
+        if w in role_map:
+            return set(role_map[w])
+    return None
+
+
 class FastResolver(Resolver):
-    """Resolver with zero-delay UIA -> Vision fallback and latency telemetry."""
+    """Resolver with exact-role UIA tie-breaking and zero-delay Vision fallback."""
 
     def __init__(
         self,
@@ -201,15 +224,55 @@ class FastResolver(Resolver):
         self._on_resolve = on_resolve
 
     async def find(self, target: str, *, wait_s: float = 0.0) -> Found | None:
-        # Never burn 1.5 s polling UIA on a miss; fall through immediately to the pixel grounder.
-        found = await super().find(target, wait_s=0.0)
-        if found is not None and self._on_resolve is not None:
-            via = "uia" if found.via.startswith("ax") else "vision"
+        t0 = time.perf_counter()
+        cands: list[dict] | None = None
+        if self.ax_query is not None:
+            cands = await self.ax_query()
+            if cands:
+                # Prefer exact role matches before generic BUTTON_ROLES tie-breaking
+                # (e.g. "New Tab button" -> AXButton rather than AXTab "New Tab").
+                want_roles = _explicit_roles(target)
+                if want_roles:
+                    filtered = [c for c in cands if c.get("role") in want_roles]
+                    if filtered:
+                        m_role = match_ax(target, filtered, threshold=0.65)
+                        if m_role:
+                            c, s = m_role
+                            self.stats["ax"] += 1
+                            found = self._found(c, "ax", t0, s)
+                            self._emit("uia", found.ms, target)
+                            return found
+                m = match_ax(target, cands)
+                if m:
+                    c, s = m
+                    self.stats["ax"] += 1
+                    found = self._found(c, "ax", t0, s)
+                    self._emit("uia", found.ms, target)
+                    return found
+
+        frame = self.frame()
+        if self.grounder is not None and frame is not None:
             try:
-                self._on_resolve(via, float(found.ms), target)
+                pt = await asyncio.wait_for(self.grounder.locate(target, frame), 15)
+            except Exception:
+                pt = None
+            if pt:
+                self.stats["grounder"] += 1
+                found = Found(
+                    pt[0], pt[1], target, f"grounder:{self.grounder.name}", (time.perf_counter() - t0) * 1000, 0.7
+                )
+                self._emit("vision", found.ms, target)
+                return found
+
+        self.stats["miss"] += 1
+        return None
+
+    def _emit(self, via: str, ms: float, target: str) -> None:
+        if self._on_resolve is not None:
+            try:
+                self._on_resolve(via, float(ms), target)
             except Exception:
                 pass
-        return found
 
 FREEFALL_LIVE_TOOLS = list(TOOLS) + [
     ToolSpec(
@@ -304,23 +367,92 @@ class FreefallLiveAgent(LiveAgent):
             asyncio.create_task(self._audio()),
         ]
 
+    async def _frames(self) -> None:
+        """Stream first frame immediately, then gate subsequent frames while idle if enabled."""
+        ring = self.s.ring
+        last_seq, last_sent, prev = 0, -1e9, None
+        was_idle = False
+        while True:
+            pause_idle = bool(self.s.settings.pause_idle_frames)
+            active = (
+                (time.monotonic() - self.s.engine._last_activity_t) <= 8.0
+                or bool(self.tasks)
+                or (self.s.clock.now() - self.last_tool_t) < self.busy_hold_s
+            )
+            if pause_idle and prev is not None and not active:
+                was_idle = True
+                await asyncio.sleep(0.15)
+                continue
+
+            if was_idle:
+                was_idle = False
+                f = ring.newest()
+            else:
+                f = await ring.wait_for(lambda fr, after=last_seq: fr.seq > after, timeout=5)
+                if f is None:
+                    f = ring.newest()
+                    idle = getattr(self.backend, "idle_s", 0.0)
+                    if not pause_idle and f is not None and prev is not None and idle > self.keepalive_s:
+                        await self.backend.send_frame(f)
+                    continue
+
+            while (wait := self.frame_gap() - (time.monotonic() - last_sent)) > 0:
+                await asyncio.sleep(min(wait, 0.1))
+            f = ring.newest()
+            if f is None:
+                continue
+            last_seq = f.seq
+            try:
+                with Image.open(BytesIO(f.jpeg)) as im:
+                    img = im.convert("RGB")
+            except Exception:
+                continue
+            frac, box = diff_box(prev, img)
+            if box is None and prev is not None:
+                self.metrics.frames_skipped += 1
+                continue
+            send, note = f, ""
+            if self.backend.prefers_crops and prev is not None and box is not None and frac < self.crop_below:
+                send, note = self._crop(f, img, box)
+                self.metrics.crops_sent += 1
+            if await self.backend.send_frame(send, note):
+                self.metrics.frames_sent += 1
+                last_sent = time.monotonic()
+                prev = img
+
     async def _on_event(self, ev) -> None:
         await super()._on_event(ev)
         if ev.kind in ("transcript_in", "activity", "tool_call", "turn_complete"):
             self.s.engine.mark_activity()
-        if ev.kind == "usage" and ev.usage:
+        if ev.kind == "transcript_in" and ev.text:
+            self.s.record_event("transcript", role="user", text=ev.text, final=bool(ev.final))
+            if ev.final and self.s.settings.instant_commands:
+                intent = instant.match(ev.text, platform="windows")
+                if intent is not None and intent.kind == "open":
+                    t0 = time.perf_counter()
+                    ok, msg = await asyncio.to_thread(open_target, intent.text)
+                    ms = (time.perf_counter() - t0) * 1000.0
+                    if ok:
+                        self.s._last_spoken_open = (intent.text.lower(), time.monotonic())
+                        if self.s.uia is not None:
+                            self.s.uia.invalidate()
+                        self.s.record_event("instant", kind="open", target=intent.text, ms=round(ms, 1), msg=msg)
+                        self.s.engine.resolve_telemetry.emit("instant", ms, f'open "{intent.text}" ({msg})')
+        elif ev.kind == "turn_complete" and self.agent_text:
+            self.s.record_event("transcript", role="agent", text=self.agent_text[-400:], final=True)
+        elif ev.kind == "usage" and ev.usage:
             u = self.metrics.usage
-            self.s.engine.usage_updated.emit(
-                {
-                    "in_text": int(u.in_text),
-                    "in_audio": int(u.in_audio),
-                    "in_image": int(u.in_image),
-                    "out_text": int(u.out_text),
-                    "out_audio": int(u.out_audio),
-                    "total": int(u.total()),
-                    "cost": float(u.cost(self.s.settings.live_model)),
-                }
-            )
+            payload = {
+                "in_text": int(u.in_text),
+                "in_audio": int(u.in_audio),
+                "in_image": int(u.in_image),
+                "out_text": int(u.out_text),
+                "out_audio": int(u.out_audio),
+                "total": int(u.total()),
+                "cost": float(u.cost(self.s.settings.live_model)),
+            }
+            self.s.record_event("usage", **payload)
+            self.s.engine.usage_updated.emit(payload)
 
     async def _tool(self, ev) -> None:
         if ev.name not in ("ask", "watch"):
@@ -345,6 +477,7 @@ class FreefallLiveAgent(LiveAgent):
         except Exception as exc:
             result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:200]}
         self.last_tool_t = self.s.clock.now()
+        self.s.record_event(ev.name, args=ev.args, result=result)
         await self._reply(ev, result)
 
     async def tool_draw(self, lines: list[str] | str = ()) -> dict:
@@ -492,19 +625,60 @@ class _LocalLiveSession:
         self._delegate_done: asyncio.Event | None = None
         self._delegate_note: str = ""
         self._stopped_ids: set[int] = set()
+        self._last_spoken_open: tuple[str, float] | None = None
+        self._log_lock = threading.Lock()
+        RUNS_DIR.mkdir(parents=True, exist_ok=True)
+        self.log_path = RUNS_DIR / f"live-{time.strftime('%Y%m%d-%H%M%S')}.jsonl"
+        self._log_fp = self.log_path.open("a", encoding="utf-8")
+        self.record_event("session.start", model=settings.live_model, grounder=settings.grounder, display=settings.display)
 
         disp = pick_display(settings.display)
         self.display = disp
-        self.capturer = Capturer(
+        self.capturer = self._start_capturer(disp)
+
+    def _start_capturer(self, disp) -> Capturer:
+        return Capturer(
             make_backend("mss"),
             disp,
             self.clock,
             self.ring,
-            fps=max(1.0, float(settings.fps)),
-            max_edge=int(settings.max_edge),
-            jpeg_quality=int(settings.jpeg_quality),
-            gate=ChangeGate(float(settings.change_threshold), 2.0),
+            fps=max(1.0, float(self.settings.fps)),
+            max_edge=int(self.settings.max_edge),
+            jpeg_quality=int(self.settings.jpeg_quality),
+            gate=ChangeGate(float(self.settings.change_threshold), 2.0),
         ).start()
+
+    def maybe_follow_cursor_display(self) -> None:
+        if int(self.settings.display) != 0:
+            return
+        try:
+            cur = pick_display(0)
+        except Exception:
+            return
+        if cur.display_id == self.display.display_id:
+            return
+        old = self.capturer
+        self.display = cur
+        self.capturer = self._start_capturer(cur)
+        try:
+            old.stop()
+        except Exception:
+            pass
+        if self.uia is not None:
+            self.uia.invalidate()
+        self.record_event("display_switch", display_id=cur.display_id)
+        self.engine.log_entry.emit("meta", f"Followed cursor to Display {cur.display_id} ({int(cur.width_pt)}×{int(cur.height_pt)})")
+
+    def record_event(self, kind: str, **payload: Any) -> None:
+        entry = {"ts": round(time.time(), 3), "t": round(self.clock.now(), 3), "kind": kind, **payload}
+        with self._log_lock:
+            if self._log_fp is None:
+                return
+            try:
+                self._log_fp.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                self._log_fp.flush()
+            except Exception:
+                pass
 
     async def ax_query(self) -> list[dict] | None:
         if self.uia is None:
@@ -515,6 +689,14 @@ class _LocalLiveSession:
         return await asyncio.to_thread(self.uia.query, frame, self.display)
 
     def close_capture(self) -> None:
+        self.record_event("session.end")
+        with self._log_lock:
+            fp, self._log_fp = self._log_fp, None
+            if fp is not None:
+                try:
+                    fp.close()
+                except Exception:
+                    pass
         if self.uia is not None:
             try:
                 self.uia.close()
@@ -624,11 +806,17 @@ class _LocalLiveSession:
             # Handle native Windows app/folder focus & launch directly (<20 ms)
             if cmd.verb == "open":
                 app_name = str(cmd.args.get("text") or "").strip()
+                spoken = self._last_spoken_open
+                if spoken is not None and spoken[0] == app_name.lower() and (time.monotonic() - spoken[1]) <= 2.5:
+                    results.append(f"{cmd.raw} (ok: already focused)")
+                    self.record_event("act", raw=cmd.raw, ok=True, deduplicated=True)
+                    continue
                 t0 = time.perf_counter()
                 ok, msg = await asyncio.to_thread(open_target, app_name)
                 ms = (time.perf_counter() - t0) * 1000.0
                 if self.uia is not None:
                     self.uia.invalidate()
+                self.record_event("act", raw=cmd.raw, ok=ok, ms=round(ms, 1), msg=msg)
                 if ok:
                     results.append(f"{cmd.raw} (ok: {msg})")
                     self.engine.resolve_telemetry.emit("open", ms, f'open "{app_name}" · {msg}')
@@ -648,6 +836,7 @@ class _LocalLiveSession:
 
             self.engine.log_entry.emit("cmd", cmd.raw)
             res = await self.executor.execute(cmd, frame)
+            self.record_event("act", raw=cmd.raw, ok=not bool(res.error), error=res.error or "")
             if self.uia is not None and cmd.verb != "wait":
                 self.uia.invalidate()
             if res.error:
@@ -747,6 +936,7 @@ class LiveSessionEngine(QObject):
         self._idle_timeout_s = 300.0
         self._sent_chunks = 0
         self._gated_chunks = 0
+        self._last_log_path = ""
 
     @property
     def is_live(self) -> bool:
@@ -790,6 +980,7 @@ class LiveSessionEngine(QObject):
         self._last_speech_t = 0.0
         self._sent_chunks = 0
         self._gated_chunks = 0
+        self._last_log_path = ""
         self.set_guardrails(settings.live_idle_timeout_min, settings.mic_silence_gate)
         self.usage_updated.emit({"total": 0, "cost": 0.0})
         self._player.set_enabled(settings.voice_enabled)
@@ -1046,6 +1237,12 @@ class LiveSessionEngine(QObject):
 
         sess = _LocalLiveSession(self, settings)
         self._session = sess
+        self._last_log_path = str(sess.log_path)
+        self.mark_activity()
+
+        def _on_resolve(via: str, ms: float, lbl: str) -> None:
+            sess.record_event("resolve", via=via, ms=round(ms, 1), target=lbl)
+            self.resolve_telemetry.emit(via, ms, lbl)
 
         try:
             first_frame = await sess.ring.wait_first(timeout=4.0)
@@ -1060,7 +1257,7 @@ class LiveSessionEngine(QObject):
                 grounder,
                 sess.ring.newest,
                 chooser=decider,
-                on_resolve=lambda via, ms, lbl: self.resolve_telemetry.emit(via, ms, lbl),
+                on_resolve=_on_resolve,
             )
             agent = FreefallLiveAgent(sess, backend, resolver, decider, speak=settings.voice_enabled)
             sess.live = agent
@@ -1071,10 +1268,14 @@ class LiveSessionEngine(QObject):
             self.state_changed.emit("listening")
             uia_tag = "UIA ON" if settings.use_uia else "UIA OFF"
             gate_tag = "MicGate ON" if settings.mic_silence_gate else "MicGate OFF"
-            self.log_entry.emit("done", f"Live connected ({settings.live_model} + {settings.grounder} · {uia_tag} · {gate_tag})")
+            self.log_entry.emit(
+                "done",
+                f"Live connected ({settings.live_model} + {settings.grounder} · {uia_tag} · {gate_tag} · log {sess.log_path.name})",
+            )
 
             # Keep alive until agent closes, stop_live() sets _is_live = False, or idle timeout expires
             while self._is_live and sess.live is agent:
+                sess.maybe_follow_cursor_display()
                 frame = sess.ring.newest()
                 if frame is not None:
                     self.screenshot_updated.emit(frame.jpeg)
