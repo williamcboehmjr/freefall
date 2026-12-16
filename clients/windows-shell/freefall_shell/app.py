@@ -1,0 +1,552 @@
+"""Freefall Windows GUI Shell entrypoint (Freefall Live Mode + Planner)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import socket
+import sys
+import threading
+from pathlib import Path
+
+from PySide6.QtCore import QObject, Signal
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtWidgets import QApplication, QSystemTrayIcon
+
+from .hotkeys import HotkeyManager
+from .live_engine import LiveSessionEngine
+from .overlay import ScreenOverlayManager
+from .runner import FreefallRunner
+from .settings import RUNS_DIR, get_gemini_api_key, load_settings, save_settings
+from .ui import (
+    ActionPromptCard,
+    CaptionToast,
+    FreefallPanel,
+    SettingsDialog,
+    StatusPill,
+    TrayController,
+)
+from .voice import VoiceController
+
+
+class ControlBridge(QObject):
+    """Optional loopback JSON-line bridge for automated verification."""
+
+    command_received = Signal(dict)
+
+    def __init__(self, port: int, status_fn=None, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._port = port
+        self._status_fn = status_fn
+        self._stop = False
+        self._sock: socket.socket | None = None
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self) -> None:
+        try:
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", self._port))
+            srv.listen(4)
+            srv.settimeout(0.5)
+            self._sock = srv
+            while not self._stop:
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                with conn:
+                    raw = conn.recv(4096).decode("utf-8", "replace").strip()
+                    if raw:
+                        try:
+                            obj = json.loads(raw)
+                            if obj.get("cmd") == "status" and self._status_fn is not None:
+                                reply = {"ok": True, **self._status_fn()}
+                                conn.sendall(json.dumps(reply).encode("utf-8") + b"\n")
+                            else:
+                                self.command_received.emit(obj)
+                                conn.sendall(b'{"ok":true}\n')
+                        except Exception as exc:
+                            conn.sendall(json.dumps({"ok": False, "error": str(exc)}).encode("utf-8") + b"\n")
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        self._stop = True
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except Exception:
+                pass
+
+
+class FreefallShell(QObject):
+    def __init__(self, app: QApplication, control_port: int | None = None) -> None:
+        super().__init__()
+        self.app = app
+        self.settings = load_settings()
+        save_settings(self.settings)
+        get_gemini_api_key()
+
+        self.pill = StatusPill()
+        self.panel = FreefallPanel()
+        self.prompt_card = ActionPromptCard()
+        self.caption = CaptionToast()
+        self.overlay = ScreenOverlayManager()
+        self.live = LiveSessionEngine()
+        self.voice = VoiceController(live_model=self.settings.live_model)
+        self.runner = FreefallRunner()
+        self.hotkeys = HotkeyManager(self.settings.hotkey)
+        self.tray = TrayController(self)
+
+        self._task_queue: list[str] = []
+        self._killed = False
+        self._settings_dlg: SettingsDialog | None = None
+        self._status_snapshot = {
+            "state": "idle",
+            "live_on": False,
+            "listening": False,
+            "running": False,
+            "transcript": "",
+            "agent_text": "",
+            "commands_count": 0,
+            "draw_count": 0,
+            "watch_events": 0,
+            "last_cmd": "",
+            "last_ask": "",
+            "last_watch": "",
+            "uia_hits": 0,
+            "vision_hits": 0,
+            "instant_hits": 0,
+            "last_resolve_via": "",
+            "last_resolve_ms": 0.0,
+            "complete": None,
+            "summary": "",
+            "missing": [],
+        }
+
+        self._apply_settings()
+        self.panel.apply_section_prefs(self.settings)
+        self._position_windows()
+        self._wire_signals()
+
+        self.hotkeys.start()
+        self.pill.fade_show()
+        self.panel.fade_show()
+
+        self._bridge = (
+            ControlBridge(control_port, status_fn=lambda: dict(self._status_snapshot), parent=self)
+            if control_port
+            else None
+        )
+        if self._bridge is not None:
+            self._bridge.command_received.connect(self._on_control_cmd)
+
+    def _position_windows(self) -> None:
+        screens = QGuiApplication.screens()
+        primary = QGuiApplication.primaryScreen() or (screens[0] if screens else None)
+        if primary is None:
+            return
+        geo = primary.availableGeometry()
+        pill_x = geo.x() + geo.width() - self.pill.width() - 16
+        pill_y = geo.y() + 12
+        self.pill.move(pill_x, pill_y)
+
+        panel_x = geo.x() + geo.width() - self.panel.width() - 16
+        panel_y = pill_y + self.pill.height() + 8
+        self.panel.move(panel_x, panel_y)
+
+    def _apply_settings(self) -> None:
+        s = self.settings
+        self.overlay.apply_settings(s)
+        self.voice.voice_enabled = s.voice_enabled
+        self.voice.live_model = s.live_model
+        self.live.set_voice_enabled(s.voice_enabled)
+        self.live.set_audio_devices(s.input_device, s.output_device)
+
+        self.pill.set_accent(s.accent_color)
+        self.panel.set_accent(s.accent_color)
+        self.prompt_card.set_accent(s.accent_color)
+        self.caption.set_accent(s.accent_color)
+        self.tray.set_accent(s.accent_color)
+
+        self.pill.set_hotkey_hint(s.hotkey)
+        self.panel.set_model(s.provider)
+        self.hotkeys.set_hotkey(s.hotkey)
+
+    def _wire_signals(self) -> None:
+        self.hotkeys.hotkey_pressed.connect(self._on_hotkey_pressed)
+        self.hotkeys.hotkey_released.connect(self._on_hotkey_released)
+        self.hotkeys.kill_switch_triggered.connect(self._on_kill_switch)
+        self.hotkeys.registration_failed.connect(lambda m: self.panel.append_log("warn", m))
+
+        self.pill.toggle_mic_clicked.connect(self._toggle_live)
+        self.pill.toggle_panel_clicked.connect(self._toggle_panel)
+        self.pill.pen_toggled.connect(self._on_pen_toggled)
+        self.pill.hide_to_tray_clicked.connect(self._hide_all_to_tray)
+        self.pill.stop_clicked.connect(self._on_kill_switch)
+
+        self.overlay.user_draw_changed.connect(self._on_user_draw_changed)
+
+        self.panel.task_submitted.connect(self._on_typed_task)
+        self.panel.mic_toggled.connect(self._toggle_live)
+        self.panel.stop_clicked.connect(self._on_kill_switch)
+        self.panel.settings_clicked.connect(self._open_settings)
+        self.panel.hide_to_tray_clicked.connect(self._hide_panel)
+        self.panel.model_changed.connect(self._on_model_changed)
+        self.panel.sections_changed.connect(self._on_sections_changed)
+
+        self.tray.tray.activated.connect(self._on_tray_activated)
+        self.tray.act_listen.triggered.connect(self._toggle_live)
+        self.tray.act_show_hide.triggered.connect(self._toggle_visibility)
+        self.tray.act_toggle_log.triggered.connect(self._toggle_live_log_section)
+        self.tray.act_pen.triggered.connect(lambda: self._on_pen_toggled(not self.overlay.user_draw_mode))
+        self.tray.act_clear_ink.triggered.connect(self.overlay.clear_drawings)
+        self.tray.act_settings.triggered.connect(self._open_settings)
+        self.tray.act_open_runs.triggered.connect(self._open_runs_folder)
+        self.tray.act_stop.triggered.connect(self._on_kill_switch)
+        self.tray.act_quit.triggered.connect(self.quit)
+
+        # Always-on Freefall Live engine
+        self.live.live_state_changed.connect(self._on_live_state)
+        self.live.state_changed.connect(self._set_state)
+        self.live.user_transcript.connect(self._on_live_user_tx)
+        self.live.agent_transcript.connect(self._on_live_agent_tx)
+        self.live.audio_level.connect(self.pill.set_audio_level)
+        self.live.command_executed.connect(self._on_command_executed)
+        self.live.draw_command.connect(self._on_draw_command)
+        self.live.ask_prompt_requested.connect(self._on_ask_prompt)
+        self.live.dismiss_prompt_requested.connect(self.prompt_card.hide)
+        self.live.caption_message.connect(self._on_caption)
+        self.live.watch_triggered.connect(self._on_watch_triggered)
+        self.live.log_entry.connect(self.panel.append_log)
+        self.live.resolve_telemetry.connect(self._on_resolve_telemetry)
+        self.live.screenshot_updated.connect(self.panel.set_screenshot)
+        self.live.delegate_requested.connect(self._start_runner_task)
+        self.live.stop_delegate_requested.connect(self.runner.stop)
+
+        self.prompt_card.answered.connect(self._on_prompt_answered)
+
+        # Turn-based planner runner (delegated multi-step tasks or Planner/Dry-run mode)
+        self.runner.state_changed.connect(self._set_state)
+        self.runner.checklist_updated.connect(self.panel.set_checklist)
+        self.runner.command_executed.connect(self._on_command_executed)
+        self.runner.log_entry.connect(self.panel.append_log)
+        self.runner.screenshot_updated.connect(self.panel.set_screenshot)
+        self.runner.finished.connect(self._on_task_finished)
+
+    def _set_state(self, state: str) -> None:
+        self._status_snapshot["state"] = state
+        self._status_snapshot["listening"] = self.live.is_live
+        self._status_snapshot["running"] = self.runner.is_running
+        self.pill.set_state(state)
+        self.panel.set_state(state)
+        self.tray.set_state(state)
+
+    def _on_live_state(self, on: bool, error: str) -> None:
+        self._status_snapshot["live_on"] = on
+        self._status_snapshot["listening"] = on
+        self.pill.set_live(on)
+        self.hotkeys.set_listening_state(on, self.settings.push_to_talk)
+        if error:
+            self.panel.append_log("warn", error)
+        if not on and not self.runner.is_running:
+            self._set_state("idle")
+
+    def _on_live_user_tx(self, text: str, final: bool) -> None:
+        self._status_snapshot["transcript"] = text
+        self.panel.set_transcript(text)
+        if final:
+            self.panel.append_log("task", f'You: "{text}"')
+
+    def _on_live_agent_tx(self, text: str, _final: bool) -> None:
+        self._status_snapshot["agent_text"] = text
+
+    def _on_command_executed(self, info: dict) -> None:
+        self._status_snapshot["commands_count"] = int(self._status_snapshot["commands_count"]) + 1
+        self._status_snapshot["last_cmd"] = str(info.get("label") or info.get("cmd") or "")
+        self.overlay.show_command(info)
+
+    def _on_draw_command(self, spec: dict) -> None:
+        self._status_snapshot["draw_count"] = int(self._status_snapshot["draw_count"]) + 1
+        self.overlay.add_drawing(spec)
+
+    def _on_pen_toggled(self, enabled: bool) -> None:
+        self.overlay.set_user_draw_mode(enabled)
+
+    def _on_user_draw_changed(self, enabled: bool) -> None:
+        self.pill.set_pen(enabled)
+        self.panel.append_log("meta", "Pen mode ON (sketch on screen; right-click to exit)" if enabled else "Pen mode OFF")
+
+    def _on_watch_triggered(self, reason: str) -> None:
+        self._status_snapshot["watch_events"] = int(self._status_snapshot["watch_events"]) + 1
+        self._status_snapshot["last_watch"] = reason
+
+    def _on_resolve_telemetry(self, via: str, ms: float, label: str) -> None:
+        self._status_snapshot["last_resolve_via"] = via
+        self._status_snapshot["last_resolve_ms"] = round(float(ms), 1)
+        if via == "uia":
+            self._status_snapshot["uia_hits"] = int(self._status_snapshot["uia_hits"]) + 1
+            self.panel.append_log("done", f"[UIA {ms:.0f} ms] {label}")
+        elif via == "vision":
+            self._status_snapshot["vision_hits"] = int(self._status_snapshot["vision_hits"]) + 1
+            self.panel.append_log("meta", f"[Vision {ms:.0f} ms] {label}")
+        elif via == "instant":
+            self._status_snapshot["instant_hits"] = int(self._status_snapshot["instant_hits"]) + 1
+            self.panel.append_log("done", f"[Instant {ms:.0f} ms] {label}")
+        elif via == "open":
+            self._status_snapshot["instant_hits"] = int(self._status_snapshot["instant_hits"]) + 1
+            self.panel.append_log("done", f"[Open {ms:.0f} ms] {label}")
+
+    def _on_ask_prompt(self, info: dict) -> None:
+        q = str(info.get("question") or "").strip()
+        opts = info.get("options") or ["Yes", "No"]
+        self._status_snapshot["last_ask"] = q
+        self.prompt_card.show_prompt(q, opts, info.get("x"), info.get("y"))
+
+    def _on_prompt_answered(self, answer: str) -> None:
+        self.panel.append_log("task", f'Answered: "{answer}"')
+        self.overlay.add_drawing({"verb": "erase", "id": "ask_target"})
+        if self.live.is_live:
+            self.live.send_text(f"User answered your question: {answer}")
+        else:
+            self._on_typed_task(answer)
+
+    def _on_caption(self, text: str) -> None:
+        self.caption.show_message(text, anchor_x=self.pill.x(), anchor_y=self.pill.y() + self.pill.height() + 4)
+
+    def _on_hotkey_pressed(self) -> None:
+        if self.settings.push_to_talk:
+            if not self.live.is_live:
+                self.live.start_live(self.settings)
+            else:
+                self.live.interrupt_audio()
+                self.live.set_mic_muted(False)
+                self._set_state("listening")
+        else:
+            self._toggle_live()
+
+    def _on_hotkey_released(self) -> None:
+        if self.settings.push_to_talk and self.live.is_live:
+            self.live.set_mic_muted(True)
+            self._set_state("thinking")
+
+    def _toggle_live(self) -> None:
+        if self.live.is_live:
+            self.live.stop_live()
+        else:
+            self.live.start_live(self.settings)
+
+    def _on_model_changed(self, provider: str) -> None:
+        self.settings.provider = provider
+        save_settings(self.settings)
+        self.panel.append_log("meta", f"Planner model switched to {provider}")
+
+    def _on_sections_changed(self, state: dict) -> None:
+        self.settings.show_transcript = bool(state.get("show_transcript", True))
+        self.settings.show_live_log = bool(state.get("show_live_log", True))
+        self.settings.show_preview = bool(state.get("show_preview", True))
+        self.settings.panel_collapsed = bool(state.get("panel_collapsed", False))
+        save_settings(self.settings)
+
+    def _on_typed_task(self, text: str) -> None:
+        clean = text.strip()
+        if not clean:
+            return
+        self.panel.set_transcript(clean)
+        if not self.panel.isVisible():
+            self.panel.fade_show()
+        if self.settings.instant_commands and self.settings.default_mode != "dry-run":
+            handled, _ = self.live.try_instant(clean, self.settings)
+            if handled:
+                return
+        if self.live.is_live and self.settings.default_mode == "live" and self.live.send_text(clean):
+            return
+        self._start_runner_task(clean)
+
+    def _start_runner_task(self, text: str) -> None:
+        clean = text.strip()
+        if not clean:
+            return
+        if self.runner.is_running:
+            self._task_queue.append(clean)
+            self.panel.append_log("meta", f'Queued (#{len(self._task_queue)}): "{clean}"')
+            return
+        self._killed = False
+        self._status_snapshot["complete"] = None
+        self._status_snapshot["summary"] = ""
+        self._status_snapshot["missing"] = []
+        self._status_snapshot["running"] = True
+        self.panel.set_transcript(clean)
+        if not self.panel.isVisible():
+            self.panel.fade_show()
+        self.runner.start_task(clean, self.settings)
+
+    def _on_task_finished(self, complete: bool, summary: str, missing: list) -> None:
+        self._status_snapshot["running"] = False
+        self._status_snapshot["complete"] = complete
+        self._status_snapshot["summary"] = summary
+        self._status_snapshot["missing"] = list(missing)
+        self.overlay.clear()
+
+        if self.live.is_live:
+            self.live.notify_delegate_finished(summary)
+        elif not self._task_queue:
+            if complete:
+                self.voice.speak("Done. All steps are verified complete.")
+            elif missing:
+                self.voice.speak(f"I stopped with incomplete steps: {', '.join(missing[:2])}.")
+            else:
+                self.voice.speak(summary)
+
+        if self._task_queue and not self._killed:
+            next_task = self._task_queue.pop(0)
+            self.panel.append_log("meta", f'Starting queued task: "{next_task}"')
+            self._start_runner_task(next_task)
+
+    def _on_kill_switch(self) -> None:
+        self._killed = True
+        self._task_queue.clear()
+        self.live.kill()
+        self.voice.interrupt_speech()
+        self.runner.stop()
+        self.prompt_card.hide()
+        self.caption.hide()
+        self.overlay.set_user_draw_mode(False)
+        self.overlay.clear()
+        self._set_state("idle")
+
+    def _on_tray_activated(self, reason) -> None:
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            self._toggle_visibility()
+
+    def _toggle_visibility(self) -> None:
+        if self.pill.isVisible() or self.panel.isVisible():
+            self._hide_all_to_tray()
+        else:
+            self._show_all()
+
+    def _show_all(self) -> None:
+        if not self.pill.isVisible():
+            self.pill.fade_show()
+        if not self.panel.isVisible():
+            self.panel.fade_show()
+
+    def _hide_all_to_tray(self) -> None:
+        self.pill.fade_hide()
+        self.panel.fade_hide()
+
+    def _hide_panel(self) -> None:
+        self.panel.fade_hide()
+
+    def _toggle_panel(self) -> None:
+        if self.panel.isVisible():
+            self.panel.fade_hide()
+        else:
+            self.panel.fade_show()
+
+    def _toggle_live_log_section(self) -> None:
+        if not self.panel.isVisible():
+            self.panel.fade_show()
+        self.panel.sec_log.set_expanded(not self.panel.sec_log.is_expanded, animate=True)
+
+    def _open_runs_folder(self) -> None:
+        RUNS_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            os.startfile(str(RUNS_DIR))
+        except Exception:
+            pass
+
+    def _open_settings(self) -> None:
+        if self._settings_dlg is not None and self._settings_dlg.isVisible():
+            self._settings_dlg.raise_()
+            self._settings_dlg.activateWindow()
+            return
+        parent = self.panel if self.panel.isVisible() else None
+        dlg = SettingsDialog(self.settings, parent)
+        self._settings_dlg = dlg
+        dlg.raise_()
+        dlg.activateWindow()
+        if dlg.exec():
+            self.settings = dlg.updated_settings()
+            save_settings(self.settings)
+            self._apply_settings()
+            self.panel.apply_section_prefs(self.settings)
+            self.panel.append_log("meta", "Settings saved & applied.")
+        self._settings_dlg = None
+
+    def _on_control_cmd(self, obj: dict) -> None:
+        cmd = obj.get("cmd")
+        if cmd == "feed_live_wav":
+            wav = Path(str(obj.get("path", "")))
+            if wav.is_file():
+                self.live.feed_test_wav(wav)
+                self.panel.append_log("meta", f"Streaming {wav.name} into Live session")
+        elif cmd == "live_text":
+            self._on_typed_task(str(obj.get("text", "")))
+        elif cmd == "start_live":
+            if not self.live.is_live:
+                self.live.start_live(self.settings)
+        elif cmd == "stop_live":
+            if self.live.is_live:
+                self.live.stop_live()
+        elif cmd == "answer_prompt":
+            self.prompt_card.hide()
+            self._on_prompt_answered(str(obj.get("text", "")))
+        elif cmd == "user_stroke":
+            pts = obj.get("points") or []
+            if len(pts) >= 2:
+                self.overlay.add_drawing(
+                    {"verb": "stroke", "keep": True, "color": "#38BDF8", "width": 5.0, "params": {"points": pts}}
+                )
+        elif cmd == "toggle_log":
+            self._toggle_live_log_section()
+        elif cmd == "toggle_preview":
+            self.panel.sec_preview.set_expanded(not self.panel.sec_preview.is_expanded, animate=False)
+        elif cmd == "hide_all":
+            self._hide_all_to_tray()
+        elif cmd == "show_all":
+            self._show_all()
+        elif cmd == "open_settings":
+            dlg = SettingsDialog(self.settings, self.panel if self.panel.isVisible() else None)
+            self._settings_dlg = dlg
+            dlg.show()
+            dlg.raise_()
+        elif cmd == "close_settings":
+            if self._settings_dlg is not None:
+                self._settings_dlg.reject()
+                self._settings_dlg = None
+        elif cmd == "run_task":
+            self._start_runner_task(str(obj.get("text", "")))
+        elif cmd == "quit":
+            self.quit()
+
+    def quit(self) -> None:
+        self.hotkeys.stop()
+        self.live.close()
+        self.voice.interrupt_speech()
+        self.runner.stop()
+        self.prompt_card.hide()
+        self.caption.hide()
+        self.overlay.close_all()
+        if self._bridge is not None:
+            self._bridge.close()
+        self.tray.tray.hide()
+        self.app.quit()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Freefall Dark-Glass GUI Shell")
+    parser.add_argument("--control-port", type=int, default=0, help="Optional loopback control port")
+    args = parser.parse_args(argv)
+
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    shell = FreefallShell(app, control_port=args.control_port or None)
+    app.aboutToQuit.connect(shell.hotkeys.stop)
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

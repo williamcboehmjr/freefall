@@ -1,0 +1,1025 @@
+"""Always-on Freefall Live engine hosting Freefall's built-in LiveAgent in-process.
+
+Streams continuous 24 kHz mic PCM + change-gated screen video over a persistent
+`gemini-4-live` WebSocket, resolves visual targets in ~900 ms via
+`ProviderGrounder("gemini:gemini-3.5-flash-lite")`, executes OS input directly
+in-process via `WindowsBackend` (SendInput), and plays interruptible 24 kHz
+voice talkback with instant barge-in.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import queue
+import re
+import struct
+import threading
+import time
+import wave
+from io import BytesIO
+from pathlib import Path
+from typing import Any
+
+import sounddevice as sd
+from PIL import Image
+from PySide6.QtCore import QObject, Signal
+
+from freefall import draw, instant
+from freefall.act.events import plan_events
+from freefall.act.executor import Executor
+from freefall.act.mapping import Mapping
+from freefall.act.windows import WindowsBackend
+from freefall.capture.backends import make_backend
+from freefall.capture.capturer import Capturer
+from freefall.capture.displays import cursor_position, pick_display
+from freefall.capture.gate import ChangeGate
+from freefall.capture.ring import FrameRing
+from freefall.clock import SessionClock
+from freefall.commands import POINTER, Command, Rejected, parse_line
+from freefall.config import Config
+from freefall.decide import get_decider
+from freefall.live import LiveAgent, ProviderGrounder, Resolver, make_backend as make_live_backend
+from freefall.live.agent import LIVE_PROMPT, REF, TOOLS, diff_box
+from freefall.live.resolve import Found
+from freefall.safety.killswitch import KillSwitch
+from freefall.tasks import TaskStore
+from freefall.types import Frame, ToolSpec
+
+from .settings import AppSettings, get_gemini_api_key, resolve_audio_device
+from .uia import WindowsUIAProvider
+from .win_open import open_target
+
+LIVE_AUDIO_RATE = 24_000
+
+
+class _AudioPlayer:
+    """Non-blocking interruptible 24 kHz PCM16LE speaker output."""
+
+    def __init__(self, device_name: str = "") -> None:
+        self._q: queue.Queue[bytes | None] = queue.Queue(maxsize=400)
+        self._stream: sd.RawOutputStream | None = None
+        self._stop = False
+        self._muted = False
+        self._device_name = device_name
+        self._lock = threading.Lock()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def set_output_device(self, device_name: str) -> None:
+        clean = (device_name or "").strip()
+        if clean == self._device_name:
+            return
+        self._device_name = clean
+        # Reopen stream on next restart or immediately if idle
+        with self._lock:
+            stream = self._stream
+            self._stream = None
+        if stream is not None:
+            try:
+                stream.abort()
+                stream.close()
+            except Exception:
+                pass
+        if not self._stop:
+            self._stop = True
+            try:
+                self._q.put_nowait(None)
+            except queue.Full:
+                pass
+            self._thread.join(timeout=1.0)
+            self._stop = False
+            self._thread = threading.Thread(target=self._loop, daemon=True)
+            self._thread.start()
+
+    def set_enabled(self, enabled: bool) -> None:
+        self._muted = not enabled
+        if self._muted:
+            self.flush()
+
+    def enqueue(self, pcm: bytes) -> None:
+        if self._muted or not pcm:
+            return
+        try:
+            self._q.put_nowait(pcm)
+        except queue.Full:
+            pass
+
+    def flush(self) -> None:
+        """Immediate barge-in cut: drop queued audio and abort active output buffer."""
+        while not self._q.empty():
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                break
+        with self._lock:
+            stream = self._stream
+            if stream is not None:
+                try:
+                    stream.abort()
+                    stream.start()
+                except Exception:
+                    pass
+
+    def close(self) -> None:
+        self._stop = True
+        self.flush()
+        try:
+            self._q.put_nowait(None)
+        except queue.Full:
+            pass
+
+    def _loop(self) -> None:
+        try:
+            dev = resolve_audio_device(self._device_name, is_input=False)
+            stream = sd.RawOutputStream(samplerate=LIVE_AUDIO_RATE, channels=1, dtype="int16", device=dev)
+            stream.start()
+            with self._lock:
+                self._stream = stream
+        except Exception:
+            return
+        try:
+            while not self._stop:
+                chunk = self._q.get()
+                if chunk is None:
+                    break
+                if self._muted:
+                    continue
+                try:
+                    stream.write(chunk)
+                except Exception:
+                    try:
+                        stream.start()
+                    except Exception:
+                        pass
+        finally:
+            with self._lock:
+                self._stream = None
+            try:
+                stream.abort()
+                stream.close()
+            except Exception:
+                pass
+
+
+FREEFALL_LIVE_PROMPT = (
+    LIVE_PROMPT
+    + """
+
+Freefall Visual Canvas & Turn-Taking Rules:
+- NEVER open MS Paint, Paintbrush, or any external drawing app when the user asks you to draw on the screen. ALWAYS use `draw(...)` to draw temporary markings directly on the transparent screen overlay!
+- The screen frame is 1280x720 (0 0 top-left, 1279 719 bottom-right). `draw(...)` accepts up to 32 lines per call, including:
+  - `stroke X1 Y1 X2 Y2 X3 Y3 ... [color=...] [width=N] [keep]` (smooth freehand curve, 2-48 points)
+  - `pen X Y DX DY ... [color=...] [width=N] [keep]` / `marker X Y DX DY ...` (relative ink / highlighter)
+  - `line X1 Y1 X2 Y2` | `arrow X1 Y1 X2 Y2 ["label"]` | `circle X Y R ["label"]` | `box X Y W H ["label"]` | `ellipse X Y W H`
+  - `step K X Y ["label"]` | `label X Y "text"` | `card X Y "text"` | `text X Y "text"` | `erase @id` | `clear`
+  - Add `keep` so sketches/game boards stay on screen across turns until `clear` or `erase`.
+- Interactive on-screen prompts (`ask`):
+  - Pause BEFORE irreversible external actions (posting on Facebook/social media, sending emails/messages, deleting, submitting forms/purchases) — highlight the final button and call `ask(question="...", target="...", options=["Yes, do it", "No, cancel"])`.
+  - Also use `ask` at natural checkpoints so the user can reply by clicking or speaking.
+- Waiting & Watching for the User's Turn (`watch`):
+  - When playing a turn-based game (e.g. tic-tac-toe, chess, sketching together) OR waiting for the user to finish a step on screen, take ONLY your turn, tell the user it's their turn, and IMMEDIATELY call `watch(reason="Waiting for the user's turn", timeout_s=45)`!
+  - NEVER take two turns in a row while waiting for the user. When `watch` returns `changed=true`, inspect the updated screen frame and take your next turn.
+- Fast OS Open:
+  - To open or switch to any Windows app or folder (Chrome, Notepad, VS Code, Settings, Downloads, etc.), call `act(lines=['open "Chrome"'])` directly — never click the Start menu.
+"""
+)
+
+
+class FastResolver(Resolver):
+    """Resolver with zero-delay UIA -> Vision fallback and latency telemetry."""
+
+    def __init__(
+        self,
+        ax_query,
+        grounder: ProviderGrounder | None,
+        frame,
+        chooser=None,
+        on_resolve=None,
+    ) -> None:
+        super().__init__(ax_query, grounder, frame, chooser=chooser)
+        self._on_resolve = on_resolve
+
+    async def find(self, target: str, *, wait_s: float = 0.0) -> Found | None:
+        # Never burn 1.5 s polling UIA on a miss; fall through immediately to the pixel grounder.
+        found = await super().find(target, wait_s=0.0)
+        if found is not None and self._on_resolve is not None:
+            via = "uia" if found.via.startswith("ax") else "vision"
+            try:
+                self._on_resolve(via, float(found.ms), target)
+            except Exception:
+                pass
+        return found
+
+FREEFALL_LIVE_TOOLS = list(TOOLS) + [
+    ToolSpec(
+        "ask",
+        "Show an interactive question/confirmation card on the user's screen (with clickable options, answerable by click or voice) and optionally highlight a UI target button.",
+        {
+            "type": "object",
+            "properties": {
+                "question": {"type": "string", "description": "Short question for the user, e.g. 'Want me to post this on Facebook?'"},
+                "target": {"type": "string", "description": "Optional visible UI element to circle/highlight next to the card, e.g. 'Post button'"},
+                "options": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "2-4 short clickable button choices, e.g. ['Yes, post it', 'No, cancel']",
+                },
+            },
+            "required": ["question"],
+        },
+    ),
+    ToolSpec(
+        "watch",
+        "Wait and watch the screen until the user makes a visual change (e.g. takes their turn, draws, clicks, or types), then wake up with the fresh frame.",
+        {
+            "type": "object",
+            "properties": {
+                "reason": {"type": "string", "description": "Short status, e.g. 'Waiting for your move'"},
+                "timeout_s": {"type": "number", "description": "Max seconds to watch before checking in (default 45)"},
+            },
+            "required": [],
+        },
+    ),
+]
+
+
+def _draw_cmd_to_spec(cmd: Command, mapping: Mapping) -> dict[str, Any]:
+    """Convert parsed draw.py Command (frame pixels) to global overlay spec."""
+    a = dict(cmd.args)
+    v = cmd.verb
+    params: dict[str, Any] = {}
+
+    if v in ("clear", "erase"):
+        return {"verb": v, "id": a.get("id", ""), "params": {}}
+
+    if "x" in a and "y" in a:
+        gx, gy = mapping.to_global(a["x"], a["y"])
+        params["x"], params["y"] = gx, gy
+    if "x1" in a and "y1" in a and "x2" in a and "y2" in a:
+        params["x1"], params["y1"] = mapping.to_global(a["x1"], a["y1"])
+        params["x2"], params["y2"] = mapping.to_global(a["x2"], a["y2"])
+    if "w" in a and "h" in a:
+        dw, dh = mapping.scale_delta(a["w"], a["h"])
+        params["w"], params["h"] = max(4.0, dw), max(4.0, dh)
+    if "r" in a:
+        dr, _ = mapping.scale_delta(a["r"], a["r"])
+        params["r"] = max(8.0, dr)
+    if "n" in a:
+        params["step"] = int(a["n"])
+    if "pts" in a:
+        params["points"] = [list(mapping.to_global(px, py)) for px, py in a["pts"]]
+    if "moves" in a and "x" in a and "y" in a:
+        cx, cy = float(a["x"]), float(a["y"])
+        pts = [list(mapping.to_global(cx, cy))]
+        for dx, dy in a["moves"]:
+            cx += float(dx)
+            cy += float(dy)
+            pts.append(list(mapping.to_global(cx, cy)))
+        params["points"] = pts
+    for k in ("label", "text", "straight"):
+        if k in a:
+            params[k] = a[k]
+
+    return {
+        "verb": v,
+        "id": a.get("id", ""),
+        "keep": bool(a.get("keep", False)),
+        "color": a.get("color"),
+        "width": a.get("width"),
+        "params": params,
+    }
+
+
+class FreefallLiveAgent(LiveAgent):
+    """LiveAgent extended with Freefall prompt, full canvas draw, watch, and interactive `ask`."""
+
+    async def start(self) -> None:
+        tools = FREEFALL_LIVE_TOOLS if self.s.settings.proactive_ask else [t for t in FREEFALL_LIVE_TOOLS if t.name != "ask"]
+        await self.backend.connect(FREEFALL_LIVE_PROMPT, tools)
+        self.metrics.started_t = self.s.clock.now()
+        self.loops = [
+            asyncio.create_task(self._events()),
+            asyncio.create_task(self._frames()),
+            asyncio.create_task(self._audio()),
+        ]
+
+    async def _tool(self, ev) -> None:
+        if ev.name not in ("ask", "watch"):
+            if ev.name == "act":
+                self.s.engine.dismiss_prompt_requested.emit()
+            await super()._tool(ev)
+            return
+        t0 = self.s.clock.now()
+        self.last_tool_t = t0
+        try:
+            if ev.name == "ask":
+                result = await self.tool_ask(**ev.args)
+            else:
+                result = await self.tool_watch(**ev.args)
+        except asyncio.CancelledError:
+            if ev.call_id in self._cancelled_calls:
+                self._cancelled_calls.discard(ev.call_id)
+                raise
+            result = {"ok": False, "error": "stopped by the user"}
+            await self._reply(ev, result)
+            raise
+        except Exception as exc:
+            result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:200]}
+        self.last_tool_t = self.s.clock.now()
+        await self._reply(ev, result)
+
+    async def tool_draw(self, lines: list[str] | str = ()) -> dict:
+        """Allow up to 32 drawing lines per call for freehand sketches and boards."""
+        if isinstance(lines, str):
+            lines = [l for l in lines.splitlines() if l.strip()]
+        if not lines:
+            return {"ok": False, "error": "no lines"}
+        frame = self.s.ring.newest()
+        fw = frame.width if frame else 1280
+        fh = frame.height if frame else 720
+        ready: list[str] = []
+        for raw_line in lines[:32]:
+            line = raw_line.strip()
+            while m := REF.search(line):
+                desc = m.group(1) or m.group(2)
+                f = await self.resolver.find(desc) if desc else self.refs.get(m.group(3))
+                if f is None:
+                    return {"ok": False, "error": f"could not find {desc or m.group(3)!r} on screen"}
+                if desc:
+                    self._ref(f)
+                line = line[: m.start()] + f"{f.x} {f.y}" + line[m.end() :]
+            p = parse_line(line, width=fw, height=fh)
+            if isinstance(p, Rejected) and ("outside screenshot" in p.reason or "runs outside" in p.reason):
+                # Clamp bare coordinate tokens softly into frame bounds so freehand edge points still draw
+                tokens = line.split()
+                clamped: list[str] = []
+                for idx, tok in enumerate(tokens):
+                    if idx > 0 and re.fullmatch(r"-?\d+", tok):
+                        val = int(tok)
+                        lim = fw - 2 if (idx % 2 == 1) else fh - 2
+                        tok = str(max(1, min(lim, val)))
+                    clamped.append(tok)
+                p = parse_line(" ".join(clamped), width=fw, height=fh)
+            if not isinstance(p, Command) or p.verb not in draw.ALL_DRAW_VERBS:
+                reason = p.reason if isinstance(p, Rejected) else "not a draw line"
+                return {"ok": False, "error": f"{line!r}: {reason}"}
+            ready.append(p.raw)
+        async with self.act_lock:
+            out = await self.s.live_act(ready)
+        return {"ok": not any("denied" in o or "error" in o or "not drawn" in o for o in out), "done": out}
+
+    async def tool_watch(self, reason: str = "Waiting for your turn", timeout_s: float = 45.0) -> dict:
+        """Pause and watch the screen until the user changes it, then push fresh frame."""
+        why = str(reason or "Waiting for your turn").strip()
+        timeout = max(3.0, min(120.0, float(timeout_s or 45.0)))
+        self.s.engine.watch_triggered.emit(why)
+        self.s.engine.log_entry.emit("plan", f"Watching: {why}")
+        self.s.engine.state_changed.emit("listening")
+
+        # Let our own just-drawn markings or clicks render before capturing baseline
+        await asyncio.sleep(0.45)
+        base_frame = self.s.ring.newest()
+        if base_frame is None:
+            return {"ok": False, "error": "no screen frame"}
+        try:
+            with Image.open(BytesIO(base_frame.jpeg)) as im:
+                base_img = im.convert("RGB")
+        except Exception:
+            return {"ok": False, "error": "could not decode baseline frame"}
+
+        deadline = time.monotonic() + timeout
+        last_seq = base_frame.seq
+        while time.monotonic() < deadline:
+            await asyncio.sleep(0.25)
+            cur = self.s.ring.newest()
+            if cur is None or cur.seq == last_seq:
+                continue
+            last_seq = cur.seq
+            try:
+                with Image.open(BytesIO(cur.jpeg)) as im:
+                    cur_img = im.convert("RGB")
+                frac, _ = diff_box(base_img, cur_img)
+            except Exception:
+                continue
+            if frac >= 0.004:
+                # Settle briefly so user finishes their stroke/click
+                await asyncio.sleep(0.75)
+                settled = self.s.ring.newest() or cur
+                self.s.engine.screenshot_updated.emit(settled.jpeg)
+                if getattr(self.backend, "session", None) is not None:
+                    await self.backend.session.send_frame(settled, wait=True)
+                else:
+                    await self.backend.send_frame(settled)
+                self.s.engine.log_entry.emit("meta", "Screen changed — resuming turn")
+                self.s.engine.state_changed.emit("thinking")
+                return {
+                    "ok": True,
+                    "changed": True,
+                    "note": "User made a move on screen; fresh frame sent. Inspect the updated screen and take your next turn.",
+                }
+        return {
+            "ok": True,
+            "changed": False,
+            "note": "No screen change detected within watch timeout; check in with the user.",
+        }
+
+    async def tool_ask(self, question: str = "", target: str = "", options: list[str] | None = None) -> dict:
+        q = str(question or "").strip()
+        if not q:
+            return {"ok": False, "error": "ask needs a question"}
+        gx: float | None = None
+        gy: float | None = None
+        if target:
+            f = await self.resolver.find(str(target), wait_s=0.6)
+            frame = self.s.ring.newest()
+            if f is not None and frame is not None:
+                gx, gy = Mapping.for_frame(frame).to_global(f.x, f.y)
+                self.s.engine.draw_command.emit(
+                    {
+                        "verb": "circle",
+                        "id": "ask_target",
+                        "color": "indigo",
+                        "width": 3.0,
+                        "duration": 10.0,
+                        "params": {"x": gx, "y": gy, "r": 26.0, "label": str(target)[:40]},
+                    }
+                )
+        opts = [str(o).strip() for o in (options or ["Yes", "No"]) if str(o).strip()]
+        self.s.engine.ask_prompt_requested.emit(
+            {"question": q, "options": opts, "x": gx, "y": gy}
+        )
+        self.s.engine.log_entry.emit("plan", f'Ask: "{q}"')
+        return {
+            "ok": True,
+            "shown": True,
+            "note": "Interactive card is shown on screen; wait for user voice reply or click.",
+        }
+
+
+class _LocalLiveSession:
+    """In-process Session adapter for Freefall's LiveAgent."""
+
+    def __init__(self, engine: "LiveSessionEngine", settings: AppSettings) -> None:
+        self.engine = engine
+        self.settings = settings
+        self.clock = SessionClock()
+        self.ring = FrameRing(8)
+        self.tasks = TaskStore()
+        self.killswitch = KillSwitch()
+        self.executor = Executor(WindowsBackend(), self.clock, self.killswitch, live=True)
+        self.uia = WindowsUIAProvider() if settings.use_uia else None
+        self.live: LiveAgent | None = None
+        self.job: asyncio.Task | None = None
+        self._delegate_done: asyncio.Event | None = None
+        self._delegate_note: str = ""
+        self._stopped_ids: set[int] = set()
+
+        disp = pick_display(settings.display)
+        self.display = disp
+        self.capturer = Capturer(
+            make_backend("mss"),
+            disp,
+            self.clock,
+            self.ring,
+            fps=max(1.0, float(settings.fps)),
+            max_edge=int(settings.max_edge),
+            jpeg_quality=int(settings.jpeg_quality),
+            gate=ChangeGate(float(settings.change_threshold), 2.0),
+        ).start()
+
+    async def ax_query(self) -> list[dict] | None:
+        if self.uia is None:
+            return None
+        frame = self.ring.newest()
+        if frame is None:
+            return None
+        return await asyncio.to_thread(self.uia.query, frame, self.display)
+
+    def close_capture(self) -> None:
+        if self.uia is not None:
+            try:
+                self.uia.close()
+            except Exception:
+                pass
+        try:
+            self.capturer.stop()
+        except Exception:
+            pass
+        try:
+            self.tasks.close()
+        except Exception:
+            pass
+
+    def describe(self, t) -> dict[str, Any]:
+        if t is None:
+            return {"task_id": 0, "title": "", "state": "done", "notes": []}
+        return {
+            "task_id": t.id,
+            "title": t.title,
+            "state": "stopped" if t.id in self._stopped_ids else t.status,
+            "notes": self.tasks.notes(t.id),
+        }
+
+    async def publish_tasks(self) -> None:
+        pass
+
+    async def emit(self, kind: str, **data: Any) -> None:
+        e = self.engine
+        if kind == "live.transcript":
+            role = data.get("role", "")
+            text = str(data.get("text") or "").strip()
+            final = bool(data.get("final", False))
+            if role == "user" and text:
+                e.user_transcript.emit(text, final)
+            elif role == "agent" and text:
+                e.agent_transcript.emit(text, final)
+                if final:
+                    e.log_entry.emit("plan", f'Agent: "{text}"')
+                    if e.is_live:
+                        e.state_changed.emit("listening")
+        elif kind == "live.activity":
+            who = data.get("who")
+            active = bool(data.get("active", False))
+            if data.get("interrupted"):
+                e.interrupt_audio()
+                e.log_entry.emit("meta", "Barge-in: interrupted previous reply")
+            elif who == "user":
+                if active:
+                    e.interrupt_audio()
+                    e.state_changed.emit("listening")
+                else:
+                    e.state_changed.emit("thinking")
+        elif kind == "ink.draw":
+            params = data.get("params") or {}
+            frame = self.ring.newest()
+            if frame is not None and "x" in params and "y" in params:
+                cx = float(params["x"]) + float(params.get("w", 0)) / 2.0
+                cy = float(params["y"]) + float(params.get("h", 0)) / 2.0
+                gx, gy = Mapping.for_frame(frame).to_global(cx, cy)
+                e.command_executed.emit({"x": gx, "y": gy, "label": str(data.get("shape") or "target")})
+        elif kind == "say":
+            txt = str(data.get("text") or "").strip()
+            if txt:
+                e.log_entry.emit("plan", f'Say: "{txt}"')
+                e.caption_message.emit(txt)
+        elif kind == "live.state":
+            e.live_state_changed.emit(bool(data.get("on", False)), str(data.get("error") or ""))
+
+    async def emit_media(self, kind: int, payload: bytes) -> None:
+        if kind == 3 and payload:
+            self.engine.play_audio(payload)
+
+    async def live_act(self, lines: list[str]) -> list[str]:
+        if self.killswitch.stopped:
+            return ["stopped by kill switch"]
+        frame = self.ring.newest() or await self.ring.wait_first(timeout=2.0)
+        if frame is None:
+            return ["error: no screen frame"]
+
+        self.engine.state_changed.emit("acting")
+        self.engine.screenshot_updated.emit(frame.jpeg)
+        mapping = Mapping.for_frame(frame)
+        results: list[str] = []
+
+        for raw in lines:
+            if self.killswitch.stopped:
+                results.append(f"{raw} (stopped)")
+                break
+            cmd = parse_line(raw, width=frame.width, height=frame.height)
+            if isinstance(cmd, Rejected):
+                results.append(f"{raw} (error: {cmd.reason})")
+                self.engine.log_entry.emit("warn", f"Rejected: {raw} ({cmd.reason})")
+                break
+            if not isinstance(cmd, Command):
+                results.append(f"{raw} (error: invalid command)")
+                break
+
+            # Handle screen drawing lines directly on our Freefall visual canvas
+            if cmd.verb in draw.ALL_DRAW_VERBS:
+                spec = _draw_cmd_to_spec(cmd, mapping)
+                self.engine.draw_command.emit(spec)
+                results.append(f"{cmd.raw} (ok)")
+                self.engine.log_entry.emit("cmd", f"draw {cmd.raw}")
+                continue
+
+            # Handle native Windows app/folder focus & launch directly (<20 ms)
+            if cmd.verb == "open":
+                app_name = str(cmd.args.get("text") or "").strip()
+                t0 = time.perf_counter()
+                ok, msg = await asyncio.to_thread(open_target, app_name)
+                ms = (time.perf_counter() - t0) * 1000.0
+                if self.uia is not None:
+                    self.uia.invalidate()
+                if ok:
+                    results.append(f"{cmd.raw} (ok: {msg})")
+                    self.engine.resolve_telemetry.emit("open", ms, f'open "{app_name}" · {msg}')
+                else:
+                    results.append(f"{cmd.raw} (error: {msg})")
+                    self.engine.log_entry.emit("warn", f"{cmd.raw} failed: {msg}")
+                    break
+                continue
+
+            # Flash target ring on overlay right before clicking/moving
+            if cmd.verb in POINTER:
+                px = cmd.args.get("x", cmd.args.get("x1"))
+                py = cmd.args.get("y", cmd.args.get("y1"))
+                if px is not None and py is not None:
+                    gx, gy = mapping.to_global(px, py)
+                    self.engine.command_executed.emit({"x": gx, "y": gy, "label": cmd.raw[:48]})
+
+            self.engine.log_entry.emit("cmd", cmd.raw)
+            res = await self.executor.execute(cmd, frame)
+            if self.uia is not None and cmd.verb != "wait":
+                self.uia.invalidate()
+            if res.error:
+                results.append(f"{cmd.raw} (error: {res.error})")
+                self.engine.log_entry.emit("warn", f"{cmd.raw} failed: {res.error}")
+                break
+            results.append(f"{cmd.raw} (ok)")
+
+        if self.engine.is_live:
+            self.engine.state_changed.emit("listening")
+        return results
+
+    async def start(self, text: str, user: bool = False) -> dict[str, Any]:
+        """Delegate a complex multi-step task to FreefallRunner while Live stays warm."""
+        t = self.tasks.add(text, activate=True)
+        self._stopped_ids.discard(t.id)
+        self._delegate_done = asyncio.Event()
+        self._delegate_note = ""
+        self.engine.delegate_requested.emit(text)
+
+        async def _wait_delegate() -> None:
+            assert self._delegate_done is not None
+            await self._delegate_done.wait()
+            if self._delegate_note:
+                self.tasks.note(self._delegate_note, t.id)
+            self.tasks.done(t.id)
+
+        self.job = asyncio.create_task(_wait_delegate())
+        return self.describe(t)
+
+    def notify_delegate_finished(self, summary: str) -> None:
+        self._delegate_note = summary
+        if self._delegate_done is not None:
+            self._delegate_done.set()
+
+    async def stop(self) -> None:
+        self.killswitch.trigger("stopped by user")
+        if self.live is not None:
+            self.live.cancel_tools()
+        self.engine.stop_delegate_requested.emit()
+        if self._delegate_done is not None:
+            self._delegate_done.set()
+        self.killswitch = KillSwitch()
+        self.executor.killswitch = self.killswitch
+
+    async def live_stop(self, notify: bool = True, *, disconnected: bool = False) -> None:
+        agent, self.live = self.live, None
+        if agent is not None:
+            try:
+                await agent.close()
+            except Exception:
+                pass
+        if notify:
+            err = "live session closed" if disconnected else ""
+            await self.emit("live.state", on=False, error=err)
+
+
+class LiveSessionEngine(QObject):
+    """Qt-friendly manager for the persistent Freefall Live session."""
+
+    live_state_changed = Signal(bool, str)  # on, error
+    state_changed = Signal(str)  # idle | listening | thinking | acting
+    user_transcript = Signal(str, bool)  # text, final
+    agent_transcript = Signal(str, bool)  # text, final
+    audio_level = Signal(float)  # 0..1
+    command_executed = Signal(dict)  # {x, y, label}
+    draw_command = Signal(dict)  # full draw.py spec in global coordinates
+    ask_prompt_requested = Signal(dict)  # {question, options, x, y}
+    dismiss_prompt_requested = Signal()
+    caption_message = Signal(str)
+    watch_triggered = Signal(str)
+    log_entry = Signal(str, str)  # kind, text
+    resolve_telemetry = Signal(str, float, str)  # via (uia|vision|instant|open), ms, label
+    screenshot_updated = Signal(bytes)
+    delegate_requested = Signal(str)
+    stop_delegate_requested = Signal()
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._player = _AudioPlayer()
+        self._input_device = ""
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._session: _LocalLiveSession | None = None
+        self._in_stream: sd.RawInputStream | None = None
+        self._is_live = False
+        self._mic_muted = False
+        self._lock = threading.Lock()
+        self._last_scroll: tuple[float, int, int] | None = None
+        self._instant_backend = WindowsBackend()
+        self._instant_clock = SessionClock()
+
+    @property
+    def is_live(self) -> bool:
+        return self._is_live
+
+    def set_voice_enabled(self, enabled: bool) -> None:
+        self._player.set_enabled(enabled)
+
+    def set_audio_devices(self, input_device: str, output_device: str) -> None:
+        self._input_device = (input_device or "").strip()
+        self._player.set_output_device(output_device)
+
+    def play_audio(self, pcm_24k: bytes) -> None:
+        self._player.enqueue(pcm_24k)
+
+    def interrupt_audio(self) -> None:
+        self._player.flush()
+
+    def set_mic_muted(self, muted: bool) -> None:
+        self._mic_muted = muted
+        if muted:
+            self.audio_level.emit(0.0)
+
+    def start_live(self, settings: AppSettings) -> None:
+        with self._lock:
+            if self._is_live:
+                return
+            self._is_live = True
+            self._mic_muted = False
+        self._player.set_enabled(settings.voice_enabled)
+        self.state_changed.emit("thinking")
+        self.log_entry.emit("meta", f"Connecting Live ({settings.live_model} + {settings.grounder})…")
+        self._thread = threading.Thread(target=self._run_thread, args=(settings,), daemon=True)
+        self._thread.start()
+
+    def stop_live(self) -> None:
+        self._player.flush()
+        self._stop_mic()
+        loop = self._loop
+        sess = self._session
+        self._is_live = False
+        if loop is not None and loop.is_running() and sess is not None:
+            fut = asyncio.run_coroutine_threadsafe(self._shutdown_async(sess), loop)
+            try:
+                fut.result(timeout=3.0)
+            except Exception:
+                pass
+        self.audio_level.emit(0.0)
+        self.state_changed.emit("idle")
+
+    def kill(self) -> None:
+        """Esc x2 immediate stop."""
+        self._player.flush()
+        sess = self._session
+        if sess is not None:
+            sess.killswitch.trigger("Esc x2 kill switch")
+        self.stop_live()
+        self.log_entry.emit("warn", "Kill switch: Live session stopped.")
+
+    def send_text(self, text: str) -> bool:
+        """Send a typed instruction directly into the warm Live session."""
+        loop = self._loop
+        sess = self._session
+        if not self._is_live or loop is None or sess is None or sess.live is None:
+            return False
+        self._player.flush()
+        self.state_changed.emit("thinking")
+        self.log_entry.emit("task", f'Live text: "{text}"')
+        asyncio.run_coroutine_threadsafe(sess.live.backend.send_text(text), loop)
+        return True
+
+    def try_instant(self, text: str, settings: AppSettings) -> tuple[bool, str]:
+        """Run a matching English instant command locally (<25 ms, zero LLM)."""
+        now = time.monotonic()
+        intent = instant.match(text, last_scroll=self._last_scroll, now=now, platform="windows")
+        if intent is None:
+            return False, ""
+
+        t0 = time.perf_counter()
+        if intent.kind == "open":
+            ok, msg = open_target(intent.text)
+            if self._session is not None and self._session.uia is not None:
+                self._session.uia.invalidate()
+            if not ok:
+                return False, ""
+            ms = (time.perf_counter() - t0) * 1000.0
+            self.resolve_telemetry.emit("instant", ms, f'open "{intent.text}" ({msg})')
+            return True, msg
+
+        try:
+            sess = self._session
+            frame = sess.ring.newest() if sess is not None else None
+            if frame is None:
+                disp = pick_display(settings.display)
+                max_edge = max(640, int(settings.max_edge))
+                if disp.width_pt >= disp.height_pt:
+                    fw = min(max_edge, int(disp.width_pt))
+                    fh = max(1, int(round(fw * disp.height_pt / disp.width_pt)))
+                else:
+                    fh = min(max_edge, int(disp.height_pt))
+                    fw = max(1, int(round(fh * disp.width_pt / disp.height_pt)))
+                frame = Frame(jpeg=b"", width=fw, height=fh, t=self._instant_clock.now(), display=disp)
+
+            mapping = Mapping.for_frame(frame)
+            gx, gy = cursor_position()
+            pointer = mapping.to_shot(gx, gy)
+            lines = instant.plan(intent, frame.width, frame.height, pointer)
+            for raw in lines:
+                cmd = parse_line(raw, width=frame.width, height=frame.height)
+                if not isinstance(cmd, Command):
+                    return False, ""
+                if cmd.verb in POINTER:
+                    px = cmd.args.get("x", cmd.args.get("x1"))
+                    py = cmd.args.get("y", cmd.args.get("y1"))
+                    if px is not None and py is not None:
+                        tx, ty = mapping.to_global(px, py)
+                        self.command_executed.emit({"x": tx, "y": ty, "label": cmd.raw[:48]})
+                for ev in plan_events(cmd, mapping):
+                    if ev.kind == "sleep":
+                        time.sleep(ev.ms / 1000.0)
+                    else:
+                        self._instant_backend.post(ev)
+                if cmd.verb == "scroll":
+                    self._last_scroll = (time.monotonic(), int(cmd.args.get("dx", 0)), int(cmd.args.get("dy", 0)))
+            if sess is not None and sess.uia is not None:
+                sess.uia.invalidate()
+            ms = (time.perf_counter() - t0) * 1000.0
+            label = " ; ".join(lines)
+            self.resolve_telemetry.emit("instant", ms, label)
+            return True, label
+        except instant.InstantError:
+            return False, ""
+        except Exception as exc:
+            self.log_entry.emit("warn", f"Instant command failed: {exc}")
+            return False, ""
+
+    def notify_delegate_finished(self, summary: str) -> None:
+        loop = self._loop
+        sess = self._session
+        if loop is not None and loop.is_running() and sess is not None:
+            loop.call_soon_threadsafe(sess.notify_delegate_finished, summary)
+
+    def feed_test_wav(self, wav_path: Path) -> bool:
+        """Stream a WAV file into the live session in realtime 40ms chunks for E2E verification."""
+        if not self._is_live or self._session is None or self._session.live is None:
+            return False
+
+        def _streamer() -> None:
+            try:
+                with wave.open(str(wav_path), "rb") as wf:
+                    ch = wf.getnchannels()
+                    rate = wf.getframerate()
+                    raw = wf.readframes(wf.getnframes())
+                samples = list(struct.unpack(f"<{len(raw) // 2}h", raw))
+                if ch > 1:
+                    samples = samples[::ch]
+                if rate != LIVE_AUDIO_RATE and samples:
+                    ratio = rate / LIVE_AUDIO_RATE
+                    n_out = max(1, int(len(samples) / ratio))
+                    samples = [samples[min(len(samples) - 1, int(i * ratio))] for i in range(n_out)]
+                pcm = struct.pack(f"<{len(samples)}h", *samples)
+                chunk_bytes = int(LIVE_AUDIO_RATE * 0.04) * 2
+                # Pause live mic while injecting test WAV so ambient noise doesn't mix
+                was_muted = self._mic_muted
+                self._mic_muted = True
+                try:
+                    for off in range(0, len(pcm), chunk_bytes):
+                        if not self._is_live or self._session is None or self._session.live is None:
+                            return
+                        chunk = pcm[off : off + chunk_bytes]
+                        self._session.live.feed_audio(chunk)
+                        time.sleep(0.035)
+                    # Trailing 600 ms silence to trigger Gemini Live VAD end-of-speech
+                    silence = b"\x00" * chunk_bytes
+                    for _ in range(15):
+                        if not self._is_live or self._session is None or self._session.live is None:
+                            return
+                        self._session.live.feed_audio(silence)
+                        time.sleep(0.035)
+                finally:
+                    self._mic_muted = was_muted
+            except Exception as exc:
+                self.log_entry.emit("warn", f"Test WAV feed error: {exc}")
+
+        threading.Thread(target=_streamer, daemon=True).start()
+        return True
+
+    def _start_mic(self) -> None:
+        self._stop_mic()
+        try:
+            dev = resolve_audio_device(self._input_device, is_input=True)
+            self._in_stream = sd.RawInputStream(
+                samplerate=LIVE_AUDIO_RATE,
+                channels=1,
+                dtype="int16",
+                blocksize=960,  # 40 ms @ 24 kHz
+                device=dev,
+                callback=self._mic_callback,
+            )
+            self._in_stream.start()
+        except Exception as exc:
+            self.log_entry.emit("warn", f"Mic open error: {exc}")
+
+    def _stop_mic(self) -> None:
+        stream = self._in_stream
+        self._in_stream = None
+        if stream is not None:
+            try:
+                stream.stop()
+                stream.close()
+            except Exception:
+                pass
+
+    def _mic_callback(self, indata, _frames, _time_info, _status) -> None:
+        if not self._is_live or self._mic_muted:
+            return
+        sess = self._session
+        if sess is None or sess.live is None:
+            return
+        raw = bytes(indata)
+        sess.live.feed_audio(raw)
+        if raw:
+            samples = struct.unpack(f"<{len(raw) // 2}h", raw)
+            rms = math.sqrt(sum(s * s for s in samples[::4]) / max(1, len(samples[::4]))) / 32768.0
+            self.audio_level.emit(min(1.0, rms * 5.0))
+
+    async def _shutdown_async(self, sess: _LocalLiveSession) -> None:
+        await sess.live_stop(notify=False)
+        sess.close_capture()
+
+    def _run_thread(self, settings: AppSettings) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        try:
+            loop.run_until_complete(self._live_main(settings))
+        except Exception as exc:
+            self.log_entry.emit("error", f"Live session error: {exc}")
+            self.live_state_changed.emit(False, str(exc))
+        finally:
+            self._stop_mic()
+            self._is_live = False
+            self._session = None
+            self._loop = None
+            try:
+                loop.close()
+            except Exception:
+                pass
+            self.audio_level.emit(0.0)
+            self.state_changed.emit("idle")
+
+    async def _live_main(self, settings: AppSettings) -> None:
+        get_gemini_api_key()
+        cfg = Config()
+        cfg.display = settings.display
+        cfg.live_provider = f"gemini-live:{settings.live_model}"
+        cfg.grounder = settings.grounder
+        cfg.live_silence_ms = int(settings.live_silence_ms)
+        cfg.stt_language = settings.stt_language
+        cfg.decider = "local"
+
+        sess = _LocalLiveSession(self, settings)
+        self._session = sess
+
+        try:
+            first_frame = await sess.ring.wait_first(timeout=4.0)
+            if first_frame is not None:
+                self.screenshot_updated.emit(first_frame.jpeg)
+
+            backend = make_live_backend(cfg.live_provider, cfg, silence_ms=int(settings.live_silence_ms))
+            grounder = ProviderGrounder(cfg.grounder, cfg)
+            decider = get_decider("local", cfg)
+            resolver = FastResolver(
+                sess.ax_query if settings.use_uia else None,
+                grounder,
+                sess.ring.newest,
+                chooser=decider,
+                on_resolve=lambda via, ms, lbl: self.resolve_telemetry.emit(via, ms, lbl),
+            )
+            agent = FreefallLiveAgent(sess, backend, resolver, decider, speak=settings.voice_enabled)
+            sess.live = agent
+            await agent.start()
+
+            self._start_mic()
+            self.live_state_changed.emit(True, "")
+            self.state_changed.emit("listening")
+            uia_tag = "UIA ON" if settings.use_uia else "UIA OFF"
+            self.log_entry.emit("done", f"Live connected ({settings.live_model} + {settings.grounder} · {uia_tag})")
+
+            # Keep alive until agent closes or stop_live() sets _is_live = False
+            while self._is_live and sess.live is agent:
+                frame = sess.ring.newest()
+                if frame is not None:
+                    self.screenshot_updated.emit(frame.jpeg)
+                await asyncio.sleep(0.6)
+        finally:
+            await self._shutdown_async(sess)
+            self.live_state_changed.emit(False, "")
+
+    def close(self) -> None:
+        self.stop_live()
+        self._player.close()

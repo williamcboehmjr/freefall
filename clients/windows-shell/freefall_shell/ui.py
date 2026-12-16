@@ -1,0 +1,1631 @@
+"""Modern modular dark-glass UI for Freefall on Windows."""
+
+from __future__ import annotations
+
+from PySide6.QtCore import (
+    QEasingCurve,
+    QParallelAnimationGroup,
+    QPoint,
+    QPropertyAnimation,
+    QRect,
+    QTimer,
+    Qt,
+    Signal,
+)
+from PySide6.QtGui import (
+    QAction,
+    QColor,
+    QIcon,
+    QPainter,
+    QPen,
+    QPixmap,
+)
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDoubleSpinBox,
+    QFormLayout,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMenu,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QStackedWidget,
+    QSystemTrayIcon,
+    QVBoxLayout,
+    QWidget,
+)
+
+from freefall.capture.displays import list_displays
+
+from .settings import AppSettings, list_audio_devices
+
+ACCENT_PRESETS = (
+    ("Indigo", "#6366F1"),
+    ("Blue", "#3B82F6"),
+    ("Cyan", "#06B6D4"),
+    ("Emerald", "#10B981"),
+    ("Violet", "#8B5CF6"),
+    ("Rose", "#F43F5E"),
+    ("Amber", "#F59E0B"),
+)
+
+
+def _accent_pair(hex_color: str) -> tuple[str, str]:
+    c = QColor(hex_color)
+    if not c.isValid():
+        c = QColor("#6366F1")
+    lighter = c.lighter(114)
+    return c.name(), lighter.name()
+
+
+def _rgba(hex_color: str, alpha: float) -> str:
+    c = QColor(hex_color)
+    if not c.isValid():
+        c = QColor("#6366F1")
+    return f"rgba({c.red()}, {c.green()}, {c.blue()}, {alpha:.2f})"
+
+
+def build_qss(accent_hex: str = "#6366F1") -> str:
+    ac, _ = _accent_pair(accent_hex)
+    return f"""
+* {{
+    font-family: "Segoe UI Variable", "Segoe UI", sans-serif;
+    color: #F4F5F8;
+}}
+QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {{
+    background-color: rgba(255, 255, 255, 0.055);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    border-radius: 9px;
+    padding: 7px 11px;
+    font-size: 12px;
+    color: #F4F5F8;
+    selection-background-color: {ac};
+}}
+QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {{
+    border: 1px solid {ac};
+    background-color: {_rgba(ac, 0.10)};
+}}
+QComboBox::drop-down {{
+    border: none;
+    width: 22px;
+}}
+QComboBox QAbstractItemView {{
+    background-color: #131620;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    selection-background-color: {ac};
+    color: #F4F5F8;
+}}
+QPlainTextEdit {{
+    background-color: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 10px;
+    padding: 8px 10px;
+    font-family: "Cascadia Mono", "Consolas", monospace;
+    font-size: 11px;
+    color: #D6DBE8;
+}}
+QScrollBar:vertical {{
+    width: 6px;
+    background: transparent;
+}}
+QScrollBar::handle:vertical {{
+    background: rgba(255, 255, 255, 0.16);
+    border-radius: 3px;
+    min-height: 24px;
+}}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+    height: 0px;
+}}
+QCheckBox {{
+    spacing: 9px;
+    font-size: 12px;
+    color: #DCE0EC;
+}}
+QCheckBox::indicator {{
+    width: 16px;
+    height: 16px;
+    border-radius: 5px;
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    background: rgba(255, 255, 255, 0.04);
+}}
+QCheckBox::indicator:checked {{
+    background: {ac};
+    border-color: {ac};
+}}
+"""
+
+
+def make_tray_icon(state: str = "idle", accent_hex: str = "#6366F1") -> QIcon:
+    pix = QPixmap(64, 64)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setBrush(QColor(13, 16, 23))
+    p.setPen(QPen(QColor(255, 255, 255, 42), 2))
+    p.drawEllipse(4, 4, 56, 56)
+
+    ac = QColor(accent_hex)
+    if not ac.isValid():
+        ac = QColor("#6366F1")
+    ring_color = {
+        "idle": QColor(148, 163, 184),
+        "listening": ac,
+        "thinking": ac.lighter(120),
+        "acting": ac,
+    }.get(state, ac)
+
+    p.setPen(QPen(ring_color, 5))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawEllipse(15, 15, 34, 34)
+    if state != "idle":
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(ring_color)
+        p.drawEllipse(25, 25, 14, 14)
+    p.end()
+    return QIcon(pix)
+
+
+class MicWaveform(QWidget):
+    """Compact 5-bar animated voice level indicator."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(26, 18)
+        self._level = 0.0
+        self._active = False
+        self._accent = QColor("#6366F1")
+
+    def set_accent(self, accent_hex: str) -> None:
+        c = QColor(accent_hex)
+        if c.isValid():
+            self._accent = c
+            self.update()
+
+    def set_active(self, active: bool) -> None:
+        self._active = active
+        if not active:
+            self._level = 0.0
+        self.update()
+
+    def set_level(self, level: float) -> None:
+        self._level = max(0.0, min(1.0, level))
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        weights = (0.45, 0.85, 1.0, 0.78, 0.5)
+        bar_w = 3
+        gap = 2.5
+        total_w = 5 * bar_w + 4 * gap
+        start_x = (self.width() - total_w) / 2.0
+        mid_y = self.height() / 2.0
+        color = self._accent if self._active else QColor(138, 146, 166, 140)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(color)
+        for idx, w in enumerate(weights):
+            h = 4.0 + (12.0 * max(0.18, self._level) * w if self._active else 0.0)
+            x = start_x + idx * (bar_w + gap)
+            p.drawRoundedRect(int(x), int(mid_y - h / 2.0), bar_w, int(h), 1.5, 1.5)
+
+
+class CollapsibleSection(QWidget):
+    """Modular panel section with smooth animated expand/collapse."""
+
+    toggled = Signal(bool)
+    height_changing = Signal()
+
+    def __init__(self, title: str, content: QWidget, expanded: bool = True, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._expanded = expanded
+        self._content = content
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(5)
+
+        self._hdr_row = QHBoxLayout()
+        self._hdr_row.setContentsMargins(2, 0, 2, 0)
+        self._hdr_row.setSpacing(6)
+
+        self._toggle_btn = QPushButton(f"{'▾' if expanded else '▸'}  {title.upper()}")
+        self._toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._toggle_btn.setFlat(True)
+        self._toggle_btn.setStyleSheet(
+            "QPushButton { background: transparent; border: none; padding: 2px 0; "
+            "font-size: 10px; font-weight: 700; letter-spacing: 0.7px; color: #8A93AA; text-align: left; }"
+            "QPushButton:hover { color: #D7DCE9; }"
+        )
+        self._toggle_btn.clicked.connect(lambda: self.set_expanded(not self._expanded))
+        self._title = title
+
+        self._hdr_row.addWidget(self._toggle_btn)
+        self._hdr_row.addStretch(1)
+        lay.addLayout(self._hdr_row)
+
+        self._wrap = QWidget()
+        wlay = QVBoxLayout(self._wrap)
+        wlay.setContentsMargins(0, 0, 0, 0)
+        wlay.addWidget(content)
+        lay.addWidget(self._wrap)
+
+        self._anim = QPropertyAnimation(self._wrap, b"maximumHeight", self)
+        self._anim.setDuration(180)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.valueChanged.connect(lambda _v: self.height_changing.emit())
+        self._anim.finished.connect(self._on_anim_done)
+
+        if not expanded:
+            self._wrap.setMaximumHeight(0)
+            self._wrap.setVisible(False)
+        else:
+            self._wrap.setMaximumHeight(16777215)
+            self._wrap.setVisible(True)
+
+    def add_header_widget(self, widget: QWidget) -> None:
+        self._hdr_row.addWidget(widget)
+
+    @property
+    def is_expanded(self) -> bool:
+        return self._expanded
+
+    def set_expanded(self, expanded: bool, animate: bool = True) -> None:
+        if self._expanded == expanded:
+            return
+        self._expanded = expanded
+        self._toggle_btn.setText(f"{'▾' if expanded else '▸'}  {self._title.upper()}")
+        self.toggled.emit(expanded)
+
+        if not animate:
+            self._wrap.setVisible(expanded)
+            self._wrap.setMaximumHeight(16777215 if expanded else 0)
+            self.height_changing.emit()
+            return
+
+        self._anim.stop()
+        if expanded:
+            self._wrap.setVisible(True)
+            self._wrap.setMaximumHeight(16777215)
+            target_h = max(36, self._content.sizeHint().height() + 4)
+            self._wrap.setMaximumHeight(0)
+            self._anim.setStartValue(0)
+            self._anim.setEndValue(target_h)
+        else:
+            cur_h = max(0, self._wrap.height())
+            self._wrap.setMaximumHeight(cur_h)
+            self._anim.setStartValue(cur_h)
+            self._anim.setEndValue(0)
+        self._anim.start()
+
+    def _on_anim_done(self) -> None:
+        if self._expanded:
+            self._wrap.setMaximumHeight(16777215)
+        else:
+            self._wrap.setVisible(False)
+        self.height_changing.emit()
+
+
+class StatusPill(QWidget):
+    """Minimal floating always-on-top status, voice, pen, and panel pill."""
+
+    toggle_mic_clicked = Signal()
+    toggle_panel_clicked = Signal()
+    pen_toggled = Signal(bool)
+    hide_to_tray_clicked = Signal()
+    stop_clicked = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self._drag_pos: QPoint | None = None
+        self._state = "idle"
+        self._live_on = False
+        self._pen_on = False
+        self._accent = "#6366F1"
+        self._hotkey = "Ctrl+Alt+Space"
+
+        root = QHBoxLayout(self)
+        root.setContentsMargins(6, 6, 6, 6)
+
+        self._shell = QFrame()
+        self._shell.setStyleSheet(
+            """
+            QFrame {
+                background-color: rgba(12, 14, 21, 240);
+                border: 1px solid rgba(255, 255, 255, 0.13);
+                border-radius: 19px;
+            }
+            """
+        )
+
+        row = QHBoxLayout(self._shell)
+        row.setContentsMargins(13, 6, 8, 6)
+        row.setSpacing(7)
+
+        self._dot = QLabel("●")
+        self._dot.setFixedWidth(12)
+        self._dot.setStyleSheet("border: none; background: transparent; color: #7C859B; font-size: 10px;")
+
+        self._label = QLabel("Freefall · Idle")
+        self._label.setFixedWidth(122)
+        self._label.setStyleSheet(
+            "border: none; background: transparent; color: #ECEEF4; font-size: 12px; font-weight: 600;"
+        )
+
+        self._wave = MicWaveform()
+        self._wave.setStyleSheet("border: none; background: transparent;")
+
+        self._mic_btn = QPushButton("Live")
+        self._mic_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._mic_btn.setFixedHeight(26)
+        self._mic_btn.clicked.connect(self.toggle_mic_clicked.emit)
+
+        self._pen_btn = QPushButton("Pen")
+        self._pen_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._pen_btn.setFixedHeight(26)
+        self._pen_btn.setToolTip("Sketch on screen (right-click screen to exit)")
+        self._pen_btn.clicked.connect(self._on_pen_click)
+
+        self._panel_btn = QPushButton("Panel")
+        self._panel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._panel_btn.setFixedHeight(26)
+        self._panel_btn.setStyleSheet(
+            """
+            QPushButton {
+                background-color: rgba(255, 255, 255, 0.06);
+                border: 1px solid rgba(255, 255, 255, 0.10);
+                border-radius: 12px;
+                padding: 0 10px;
+                color: #D2D6E2;
+                font-size: 11px;
+                font-weight: 500;
+            }
+            QPushButton:hover { background-color: rgba(255, 255, 255, 0.13); }
+            """
+        )
+        self._panel_btn.clicked.connect(self.toggle_panel_clicked.emit)
+
+        self._close_btn = QPushButton("×")
+        self._close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._close_btn.setFixedSize(22, 22)
+        self._close_btn.setToolTip("Hide to system tray")
+        self._close_btn.setStyleSheet(
+            "QPushButton { background: transparent; border: none; border-radius: 11px; color: #8A93AA; font-size: 13px; }"
+            "QPushButton:hover { background: rgba(255,255,255,0.10); color: #F4F5F8; }"
+        )
+        self._close_btn.clicked.connect(self.hide_to_tray_clicked.emit)
+
+        row.addWidget(self._dot)
+        row.addWidget(self._label)
+        row.addStretch(1)
+        row.addWidget(self._wave)
+        row.addWidget(self._mic_btn)
+        row.addWidget(self._pen_btn)
+        row.addWidget(self._panel_btn)
+        row.addWidget(self._close_btn)
+        root.addWidget(self._shell)
+        self.setFixedWidth(404)
+        self.setFixedHeight(50)
+
+        self._fade = QPropertyAnimation(self, b"windowOpacity", self)
+        self._fade.setDuration(150)
+        self._fade.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        self._style_mic_btn(False)
+        self._style_pen_btn(False)
+
+    def set_accent(self, accent_hex: str) -> None:
+        self._accent = accent_hex
+        self._wave.set_accent(accent_hex)
+        self._style_mic_btn(self._live_on or self._state == "listening")
+        self.set_state(self._state)
+
+    def fade_show(self) -> None:
+        self._fade.stop()
+        try:
+            self._fade.finished.disconnect()
+        except Exception:
+            pass
+        self.setWindowOpacity(0.0)
+        self.show()
+        self._fade.setStartValue(0.0)
+        self._fade.setEndValue(1.0)
+        self._fade.start()
+
+    def fade_hide(self) -> None:
+        if not self.isVisible():
+            return
+        self._fade.stop()
+        try:
+            self._fade.finished.disconnect()
+        except Exception:
+            pass
+        self._fade.setStartValue(self.windowOpacity())
+        self._fade.setEndValue(0.0)
+        self._fade.finished.connect(self.hide)
+        self._fade.start()
+
+    def _on_pen_click(self) -> None:
+        self._pen_on = not self._pen_on
+        self._style_pen_btn(self._pen_on)
+        self.pen_toggled.emit(self._pen_on)
+
+    def set_pen(self, active: bool) -> None:
+        self._pen_on = active
+        self._style_pen_btn(active)
+
+    def _style_pen_btn(self, on: bool) -> None:
+        if on:
+            self._pen_btn.setStyleSheet(
+                "QPushButton { background-color: rgba(56, 189, 248, 0.25); border: 1px solid #38BDF8; "
+                "border-radius: 12px; padding: 0 9px; color: #E0F2FE; font-size: 11px; font-weight: 600; }"
+            )
+        else:
+            self._pen_btn.setStyleSheet(
+                "QPushButton { background-color: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.10); "
+                "border-radius: 12px; padding: 0 9px; color: #D2D6E2; font-size: 11px; font-weight: 500; }"
+                "QPushButton:hover { background-color: rgba(255, 255, 255, 0.13); }"
+            )
+
+    def _style_mic_btn(self, hot: bool) -> None:
+        ac, hov = _accent_pair(self._accent)
+        if hot:
+            self._mic_btn.setText("Live On")
+            self._mic_btn.setStyleSheet(
+                f"QPushButton {{ background-color: {ac}; border: none; border-radius: 12px; "
+                f"padding: 0 11px; color: #FFFFFF; font-size: 11px; font-weight: 600; }}"
+                f"QPushButton:hover {{ background-color: {hov}; }}"
+            )
+        else:
+            self._mic_btn.setText("Live")
+            self._mic_btn.setStyleSheet(
+                f"QPushButton {{ background-color: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.10); "
+                f"border-radius: 12px; padding: 0 10px; color: #D2D6E2; font-size: 11px; font-weight: 500; }}"
+                f"QPushButton:hover {{ background-color: {_rgba(ac, 0.24)}; border-color: {ac}; }}"
+            )
+
+    def set_live(self, active: bool) -> None:
+        self._live_on = active
+        self._style_mic_btn(active)
+        self._wave.set_active(active)
+        self._shell.update()
+        self.update()
+
+    def set_hotkey_hint(self, hotkey: str) -> None:
+        self._hotkey = hotkey
+        self._mic_btn.setToolTip(f"Toggle Freefall Live mode ({hotkey})")
+
+    def set_state(self, state: str) -> None:
+        self._state = state
+        ac, hov = _accent_pair(self._accent)
+        colors = {
+            "idle": ("#7C859B", "Idle"),
+            "listening": (ac, "Live"),
+            "thinking": (hov, "Thinking"),
+            "acting": (ac, "Acting"),
+        }
+        dot_color, text = colors.get(state, ("#7C859B", state.title()))
+        self._dot.setStyleSheet(f"border: none; background: transparent; color: {dot_color}; font-size: 10px;")
+        self._label.setText(f"Freefall · {text}")
+        hot = self._live_on or state == "listening"
+        self._wave.set_active(hot)
+        self._style_mic_btn(hot)
+        self._shell.update()
+        self.update()
+
+    def set_audio_level(self, level: float) -> None:
+        self._wave.set_level(level)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._drag_pos is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+
+    def mouseReleaseEvent(self, _event) -> None:
+        self._drag_pos = None
+
+
+class FreefallPanel(QWidget):
+    """Modular, smoothly animated dark-glass workspace panel for Freefall."""
+
+    task_submitted = Signal(str)
+    mic_toggled = Signal()
+    stop_clicked = Signal()
+    settings_clicked = Signal()
+    hide_to_tray_clicked = Signal()
+    model_changed = Signal(str)
+    sections_changed = Signal(dict)  # {show_transcript, show_live_log, show_preview, panel_collapsed}
+
+    _MODELS = (
+        ("Hydrogen", "gemini:gemini-4-hydrogen"),
+        ("Flash-Lite", "gemini:gemini-3.5-flash-lite"),
+        ("Neon", "gemini:gemini-4-neon"),
+    )
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self._accent = "#6366F1"
+        self.setStyleSheet(build_qss(self._accent))
+        self._drag_pos: QPoint | None = None
+        self._collapsed = False
+        self._panel_width = 404
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(6, 6, 6, 6)
+
+        self._card = QFrame()
+        self._card.setObjectName("glassCard")
+        self._card.setStyleSheet(
+            "#glassCard { background-color: rgba(12, 14, 21, 240); "
+            "border: 1px solid rgba(255, 255, 255, 0.11); border-radius: 16px; }"
+        )
+
+        vbox = QVBoxLayout(self._card)
+        vbox.setContentsMargins(14, 12, 14, 14)
+        vbox.setSpacing(10)
+
+        # Header
+        hdr = QHBoxLayout()
+        hdr.setSpacing(7)
+        title = QLabel("Freefall")
+        title.setStyleSheet("font-size: 14px; font-weight: 700; color: #F4F5F8; border: none;")
+
+        self._state_badge = QLabel("IDLE")
+        self._state_badge.setStyleSheet(
+            "background: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.08); "
+            "border-radius: 9px; padding: 2px 8px; font-size: 10px; font-weight: 700; color: #9BA3B8;"
+        )
+
+        self._model_idx = 0
+        self._model_btn = QPushButton("Hydrogen")
+        self._model_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._model_btn.setFixedHeight(24)
+        self._model_btn.setToolTip("Switch planner model (Hydrogen / Flash-Lite / Neon)")
+        self._model_btn.clicked.connect(self._cycle_model)
+
+        self._stop_btn = QPushButton("Esc×2")
+        self._stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._stop_btn.setFixedHeight(24)
+        self._stop_btn.setToolTip("Stop everything (Esc twice)")
+        self._stop_btn.setStyleSheet(
+            "QPushButton { background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.10); "
+            "border-radius: 8px; padding: 0 8px; font-size: 10px; color: #D2D6E2; }"
+            "QPushButton:hover { background: rgba(239, 68, 68, 0.24); border-color: rgba(239, 68, 68, 0.55); }"
+        )
+        self._stop_btn.clicked.connect(self.stop_clicked.emit)
+
+        icon_btn_qss = (
+            "QPushButton { background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.10); "
+            "border-radius: 8px; font-size: 12px; color: #C8CEDD; }"
+            "QPushButton:hover { background: rgba(255, 255, 255, 0.13); color: #FFFFFF; }"
+        )
+
+        self._gear_btn = QPushButton("⚙")
+        self._gear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._gear_btn.setFixedSize(26, 24)
+        self._gear_btn.setToolTip("Settings")
+        self._gear_btn.setStyleSheet(icon_btn_qss)
+        self._gear_btn.clicked.connect(self.settings_clicked.emit)
+
+        self._collapse_btn = QPushButton("–")
+        self._collapse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._collapse_btn.setFixedSize(26, 24)
+        self._collapse_btn.setToolTip("Collapse / Expand panel")
+        self._collapse_btn.setStyleSheet(icon_btn_qss)
+        self._collapse_btn.clicked.connect(self.toggle_collapse)
+
+        self._close_btn = QPushButton("×")
+        self._close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._close_btn.setFixedSize(24, 24)
+        self._close_btn.setToolTip("Hide panel (tray keeps running)")
+        self._close_btn.setStyleSheet(icon_btn_qss)
+        self._close_btn.clicked.connect(self.hide_to_tray_clicked.emit)
+
+        hdr.addWidget(title)
+        hdr.addWidget(self._state_badge)
+        hdr.addStretch(1)
+        hdr.addWidget(self._model_btn)
+        hdr.addWidget(self._stop_btn)
+        hdr.addWidget(self._gear_btn)
+        hdr.addWidget(self._collapse_btn)
+        hdr.addWidget(self._close_btn)
+        vbox.addLayout(hdr)
+
+        # Collapsible body
+        self._body = QWidget()
+        body_lay = QVBoxLayout(self._body)
+        body_lay.setContentsMargins(0, 0, 0, 0)
+        body_lay.setSpacing(10)
+
+        # Prompt bar
+        prompt_row = QHBoxLayout()
+        prompt_row.setSpacing(7)
+        self._input = QLineEdit()
+        self._input.setPlaceholderText("Speak with Ctrl+Alt+Space or type a task…")
+        self._input.returnPressed.connect(self._submit_input)
+        self._run_btn = QPushButton("Run")
+        self._run_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._run_btn.setFixedHeight(32)
+        self._run_btn.clicked.connect(self._submit_input)
+        prompt_row.addWidget(self._input, 1)
+        prompt_row.addWidget(self._run_btn)
+        body_lay.addLayout(prompt_row)
+
+        # Section 1: Transcript & Plan
+        tx_wrap = QWidget()
+        tx_wrap_lay = QVBoxLayout(tx_wrap)
+        tx_wrap_lay.setContentsMargins(0, 0, 0, 0)
+        tx_wrap_lay.setSpacing(6)
+
+        self._tx_box = QFrame()
+        tx_lay = QVBoxLayout(self._tx_box)
+        tx_lay.setContentsMargins(10, 8, 10, 8)
+        self._tx_lbl = QLabel("Ready — press Ctrl+Alt+Space or type a command.")
+        self._tx_lbl.setWordWrap(True)
+        self._tx_lbl.setStyleSheet("font-size: 12px; color: #F4F5F8; border: none; background: transparent;")
+        tx_lay.addWidget(self._tx_lbl)
+        tx_wrap_lay.addWidget(self._tx_box)
+
+        self._chk_container = QWidget()
+        self._chk_lay = QVBoxLayout(self._chk_container)
+        self._chk_lay.setContentsMargins(2, 0, 2, 0)
+        self._chk_lay.setSpacing(4)
+        self._chk_placeholder = QLabel("Checklist appears on multi-step tasks.")
+        self._chk_placeholder.setStyleSheet("font-size: 11px; color: #727A92;")
+        self._chk_lay.addWidget(self._chk_placeholder)
+        tx_wrap_lay.addWidget(self._chk_container)
+
+        self.sec_transcript = CollapsibleSection("Transcript + Plan", tx_wrap, expanded=True)
+        body_lay.addWidget(self.sec_transcript)
+
+        # Section 2: Live Log (independently hideable / collapsible)
+        self._log = QPlainTextEdit()
+        self._log.setReadOnly(True)
+        self._log.setMaximumBlockCount(400)
+        self._log.setFixedHeight(170)
+
+        self.sec_log = CollapsibleSection("Live Log", self._log, expanded=True)
+        clear_log_btn = QPushButton("Clear")
+        clear_log_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        clear_log_btn.setStyleSheet(
+            "QPushButton { background: transparent; border: none; color: #7C859B; font-size: 10px; padding: 1px 4px; }"
+            "QPushButton:hover { color: #E2E6F2; }"
+        )
+        clear_log_btn.clicked.connect(self._log.clear)
+        self.sec_log.add_header_widget(clear_log_btn)
+        body_lay.addWidget(self.sec_log)
+
+        # Section 3: Screen Preview
+        self._thumb = QLabel("Waiting for screen capture…")
+        self._thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._thumb.setFixedHeight(138)
+        self._thumb.setStyleSheet(
+            "background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.08); "
+            "border-radius: 10px; font-size: 11px; color: #727A92;"
+        )
+        self.sec_preview = CollapsibleSection("Screen Preview", self._thumb, expanded=True)
+        body_lay.addWidget(self.sec_preview)
+
+        vbox.addWidget(self._body)
+        outer.addWidget(self._card)
+
+        for sec in (self.sec_transcript, self.sec_log, self.sec_preview):
+            sec.height_changing.connect(self._refit_height)
+            sec.toggled.connect(lambda _exp: self._emit_sections())
+
+        self._geom_anim = QPropertyAnimation(self, b"geometry", self)
+        self._geom_anim.setDuration(190)
+        self._geom_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        self._fade = QPropertyAnimation(self, b"windowOpacity", self)
+        self._fade.setDuration(160)
+        self._fade.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        self.set_accent(self._accent)
+        self._refit_height()
+
+    def set_accent(self, accent_hex: str) -> None:
+        self._accent = accent_hex
+        ac, hov = _accent_pair(accent_hex)
+        self.setStyleSheet(build_qss(ac))
+        self._model_btn.setStyleSheet(
+            f"QPushButton {{ background: {_rgba(ac, 0.16)}; border: 1px solid {_rgba(ac, 0.34)}; "
+            f"border-radius: 8px; padding: 0 8px; font-size: 10px; font-weight: 600; color: #D8DDFB; }}"
+            f"QPushButton:hover {{ background: {_rgba(ac, 0.28)}; }}"
+        )
+        self._run_btn.setStyleSheet(
+            f"QPushButton {{ background-color: {ac}; border: none; border-radius: 9px; "
+            f"padding: 0 14px; color: #FFFFFF; font-size: 12px; font-weight: 600; }}"
+            f"QPushButton:hover {{ background-color: {hov}; }}"
+        )
+        self._tx_box.setStyleSheet(
+            f"background: {_rgba(ac, 0.08)}; border: 1px solid {_rgba(ac, 0.24)}; border-radius: 10px;"
+        )
+        self.set_state("idle" if self._state_badge.text() == "IDLE" else self._state_badge.text().lower())
+
+    def apply_section_prefs(self, settings: AppSettings) -> None:
+        self.sec_transcript.set_expanded(settings.show_transcript, animate=False)
+        self.sec_log.set_expanded(settings.show_live_log, animate=False)
+        self.sec_preview.set_expanded(settings.show_preview, animate=False)
+        if settings.panel_collapsed != self._collapsed:
+            self._collapsed = settings.panel_collapsed
+            self._body.setVisible(not self._collapsed)
+            self._collapse_btn.setText("+" if self._collapsed else "–")
+        self._refit_height()
+
+    def _emit_sections(self) -> None:
+        self.sections_changed.emit(
+            {
+                "show_transcript": self.sec_transcript.is_expanded,
+                "show_live_log": self.sec_log.is_expanded,
+                "show_preview": self.sec_preview.is_expanded,
+                "panel_collapsed": self._collapsed,
+            }
+        )
+
+    def _refit_height(self) -> None:
+        self.setFixedWidth(self._panel_width)
+        target_h = 62 if self._collapsed else max(130, self.sizeHint().height())
+        self.resize(self._panel_width, target_h)
+
+    def fade_show(self) -> None:
+        self._fade.stop()
+        try:
+            self._fade.finished.disconnect()
+        except Exception:
+            pass
+        self.setWindowOpacity(0.0)
+        self.show()
+        self.raise_()
+        self._fade.setStartValue(0.0)
+        self._fade.setEndValue(1.0)
+        self._fade.start()
+
+    def fade_hide(self) -> None:
+        if not self.isVisible():
+            return
+        self._fade.stop()
+        try:
+            self._fade.finished.disconnect()
+        except Exception:
+            pass
+        self._fade.setStartValue(self.windowOpacity())
+        self._fade.setEndValue(0.0)
+        self._fade.finished.connect(self.hide)
+        self._fade.start()
+
+    def _cycle_model(self) -> None:
+        self._model_idx = (self._model_idx + 1) % len(self._MODELS)
+        label, provider = self._MODELS[self._model_idx]
+        self._model_btn.setText(label)
+        self.model_changed.emit(provider)
+
+    def set_model(self, provider: str) -> None:
+        for idx, (label, spec) in enumerate(self._MODELS):
+            if spec == provider:
+                self._model_idx = idx
+                self._model_btn.setText(label)
+                return
+        short = provider.split(":", 1)[-1].removeprefix("gemini-")[:12]
+        self._model_btn.setText(short or "Custom")
+
+    def _submit_input(self) -> None:
+        text = self._input.text().strip()
+        if text:
+            self._input.clear()
+            self.task_submitted.emit(text)
+
+    def set_state(self, state: str) -> None:
+        ac, _ = _accent_pair(self._accent)
+        styles = {
+            "idle": ("rgba(255, 255, 255, 0.06)", "rgba(255, 255, 255, 0.10)", "#9BA3B8", "IDLE"),
+            "listening": (_rgba(ac, 0.24), _rgba(ac, 0.42), "#E0E7FF", "LIVE"),
+            "thinking": (_rgba(ac, 0.16), _rgba(ac, 0.34), "#C7D2FE", "THINKING"),
+            "acting": (_rgba(ac, 0.28), _rgba(ac, 0.50), "#FFFFFF", "ACTING"),
+        }
+        bg, brd, fg, label = styles.get(state, styles["idle"])
+        self._state_badge.setText(label)
+        self._state_badge.setStyleSheet(
+            f"background: {bg}; border: 1px solid {brd}; "
+            f"border-radius: 9px; padding: 2px 8px; font-size: 10px; font-weight: 700; color: {fg};"
+        )
+
+    def set_transcript(self, text: str) -> None:
+        self._tx_lbl.setText(text)
+        self._refit_height()
+
+    def set_checklist(self, items: list[dict]) -> None:
+        while self._chk_lay.count():
+            item = self._chk_lay.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        if not items:
+            lbl = QLabel("Checklist appears on multi-step tasks.")
+            lbl.setStyleSheet("font-size: 11px; color: #727A92;")
+            self._chk_lay.addWidget(lbl)
+            self._refit_height()
+            return
+        for it in items:
+            done = bool(it.get("done", False))
+            step = str(it.get("step", ""))
+            mark = "✓" if done else "○"
+            color = "#A5B4FC" if done else "#C8CEDD"
+            lbl = QLabel(f"{mark}  {step}")
+            lbl.setWordWrap(True)
+            lbl.setStyleSheet(f"font-size: 11px; color: {color};")
+            self._chk_lay.addWidget(lbl)
+        self._refit_height()
+
+    def append_log(self, kind: str, msg: str) -> None:
+        prefix = {
+            "task": "▶",
+            "plan": "•",
+            "turn": "◆",
+            "cmd": "→",
+            "timing": " ",
+            "meta": "·",
+            "done": "✓",
+            "warn": "!",
+            "error": "✕",
+        }.get(kind, "·")
+        self._log.appendPlainText(f"{prefix} {msg}")
+
+    def set_screenshot(self, jpeg_bytes: bytes) -> None:
+        pix = QPixmap()
+        if pix.loadFromData(jpeg_bytes, "JPEG"):
+            scaled = pix.scaled(
+                max(200, self._thumb.width() - 6),
+                max(100, self._thumb.height() - 6),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            self._thumb.setPixmap(scaled)
+
+    def toggle_collapse(self) -> None:
+        self._collapsed = not self._collapsed
+        self._body.setVisible(not self._collapsed)
+        self._collapse_btn.setText("+" if self._collapsed else "–")
+        cur = self.geometry()
+        target_h = 62 if self._collapsed else max(130, self.sizeHint().height())
+        self._geom_anim.stop()
+        self._geom_anim.setStartValue(cur)
+        self._geom_anim.setEndValue(QRect(cur.x(), cur.y(), self._panel_width, target_h))
+        self._geom_anim.start()
+        self._emit_sections()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._drag_pos is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+
+    def mouseReleaseEvent(self, _event) -> None:
+        self._drag_pos = None
+
+
+LiveLogPanel = FreefallPanel
+
+
+class ActionPromptCard(QWidget):
+    """Interactive dark-glass card where Freefall asks the user a question or confirmation on screen."""
+
+    answered = Signal(str)
+    dismissed = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self._accent = "#6366F1"
+        self.setStyleSheet(build_qss(self._accent))
+        self._drag_pos: QPoint | None = None
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(6, 6, 6, 6)
+
+        self._card = QFrame()
+        self._card.setObjectName("askCard")
+
+        lay = QVBoxLayout(self._card)
+        lay.setContentsMargins(14, 11, 14, 12)
+        lay.setSpacing(9)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(6)
+        self._dot = QLabel("●")
+        self._badge = QLabel("FREEFALL ASKS")
+        self._badge.setStyleSheet(
+            "font-size: 9px; font-weight: 700; letter-spacing: 0.8px; color: #A5B4FC; border: none; background: transparent;"
+        )
+        close_btn = QPushButton("✕")
+        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_btn.setFixedSize(20, 20)
+        close_btn.setStyleSheet(
+            "QPushButton { background: transparent; border: none; color: #8A93AA; font-size: 11px; border-radius: 6px; }"
+            "QPushButton:hover { background: rgba(255,255,255,0.08); color: #F4F5F8; }"
+        )
+        close_btn.clicked.connect(self._on_dismiss)
+        hdr.addWidget(self._dot)
+        hdr.addWidget(self._badge)
+        hdr.addStretch(1)
+        hdr.addWidget(close_btn)
+        lay.addLayout(hdr)
+
+        self._question = QLabel("")
+        self._question.setWordWrap(True)
+        self._question.setStyleSheet(
+            "font-size: 13px; font-weight: 600; color: #F4F5F8; border: none; background: transparent;"
+        )
+        lay.addWidget(self._question)
+
+        self._btn_row = QHBoxLayout()
+        self._btn_row.setSpacing(7)
+        lay.addLayout(self._btn_row)
+
+        self._reply = QLineEdit()
+        self._reply.setPlaceholderText("Or type / speak your reply…")
+        self._reply.returnPressed.connect(self._on_reply_entered)
+        lay.addWidget(self._reply)
+
+        outer.addWidget(self._card)
+        self.setFixedWidth(352)
+        self.set_accent(self._accent)
+
+    def set_accent(self, accent_hex: str) -> None:
+        self._accent = accent_hex
+        ac, _ = _accent_pair(accent_hex)
+        self.setStyleSheet(build_qss(ac))
+        self._card.setStyleSheet(
+            f"#askCard {{ background-color: rgba(12, 14, 21, 244); "
+            f"border: 1px solid {_rgba(ac, 0.55)}; border-radius: 14px; }}"
+        )
+        self._dot.setStyleSheet(f"color: {ac}; font-size: 9px; border: none; background: transparent;")
+
+    def show_prompt(
+        self,
+        question: str,
+        options: list[str] | None = None,
+        gx: float | None = None,
+        gy: float | None = None,
+    ) -> None:
+        self._question.setText(question)
+        self._reply.clear()
+
+        while self._btn_row.count():
+            item = self._btn_row.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        opts = [str(o).strip() for o in (options or []) if str(o).strip()] or ["Yes", "No"]
+        ac, hov = _accent_pair(self._accent)
+
+        for idx, opt in enumerate(opts[:4]):
+            btn = QPushButton(opt)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setFixedHeight(28)
+            if idx == 0:
+                btn.setStyleSheet(
+                    f"QPushButton {{ background: {ac}; border: none; border-radius: 8px; padding: 0 12px; color: #FFFFFF; font-size: 11px; font-weight: 600; }}"
+                    f"QPushButton:hover {{ background: {hov}; }}"
+                )
+            else:
+                btn.setStyleSheet(
+                    "QPushButton { background: rgba(255,255,255,0.07); border: 1px solid rgba(255,255,255,0.12); border-radius: 8px; padding: 0 12px; color: #E2E5EF; font-size: 11px; font-weight: 500; }"
+                    "QPushButton:hover { background: rgba(255,255,255,0.14); }"
+                )
+            btn.clicked.connect(lambda _checked=False, ans=opt: self._pick(ans))
+            self._btn_row.addWidget(btn)
+        self._btn_row.addStretch(1)
+
+        self.adjustSize()
+        self._place(gx, gy)
+        self.show()
+        self.raise_()
+
+    def _place(self, gx: float | None, gy: float | None) -> None:
+        from PySide6.QtGui import QGuiApplication
+
+        screens = QGuiApplication.screens()
+        target_scr = QGuiApplication.primaryScreen() or (screens[0] if screens else None)
+        if gx is not None and gy is not None:
+            for scr in screens:
+                if scr.geometry().contains(int(gx), int(gy)):
+                    target_scr = scr
+                    break
+        if target_scr is None:
+            return
+        geo = target_scr.availableGeometry()
+        w, h = self.width(), self.sizeHint().height()
+        if gx is not None and gy is not None:
+            px = int(gx) + 28
+            if px + w > geo.x() + geo.width() - 12:
+                px = int(gx) - w - 28
+            py = int(gy) - 24
+        else:
+            px = geo.x() + (geo.width() - w) // 2
+            py = geo.y() + 68
+        px = max(geo.x() + 12, min(px, geo.x() + geo.width() - w - 12))
+        py = max(geo.y() + 12, min(py, geo.y() + geo.height() - h - 12))
+        self.move(px, py)
+
+    def _pick(self, answer: str) -> None:
+        self.hide()
+        self.answered.emit(answer)
+
+    def _on_reply_entered(self) -> None:
+        txt = self._reply.text().strip()
+        if txt:
+            self._pick(txt)
+
+    def _on_dismiss(self) -> None:
+        self.hide()
+        self.dismissed.emit()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._drag_pos is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+
+    def mouseReleaseEvent(self, _event) -> None:
+        self._drag_pos = None
+
+
+class CaptionToast(QWidget):
+    """Floating dark-glass caption pill for Freefall say/speech messages on screen."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowTransparentForInput
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(4, 4, 4, 4)
+        self._frame = QFrame()
+        lay = QHBoxLayout(self._frame)
+        lay.setContentsMargins(12, 8, 12, 8)
+        self._lbl = QLabel("")
+        self._lbl.setWordWrap(True)
+        self._lbl.setMaximumWidth(360)
+        self._lbl.setStyleSheet("border: none; background: transparent; color: #F4F5F8; font-size: 12px;")
+        lay.addWidget(self._lbl)
+        outer.addWidget(self._frame)
+
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.timeout.connect(self.hide)
+        self.set_accent("#6366F1")
+
+    def set_accent(self, accent_hex: str) -> None:
+        ac, _ = _accent_pair(accent_hex)
+        self._frame.setStyleSheet(
+            f"QFrame {{ background-color: rgba(12, 14, 21, 240); border: 1px solid {_rgba(ac, 0.40)}; border-radius: 12px; }}"
+        )
+
+    def show_message(self, text: str, anchor_x: int | None = None, anchor_y: int | None = None) -> None:
+        from PySide6.QtGui import QGuiApplication
+
+        clean = text.strip()
+        if not clean:
+            return
+        self._lbl.setText(clean)
+        self.adjustSize()
+        screens = QGuiApplication.screens()
+        primary = QGuiApplication.primaryScreen() or (screens[0] if screens else None)
+        if primary is not None:
+            geo = primary.availableGeometry()
+            w = self.sizeHint().width()
+            x = anchor_x if anchor_x is not None else geo.x() + (geo.width() - w) // 2
+            y = anchor_y if anchor_y is not None else geo.y() + 66
+            x = max(geo.x() + 12, min(x, geo.x() + geo.width() - w - 12))
+            self.move(x, y)
+        self.show()
+        self.raise_()
+        ms = 9000 if clean.endswith("?") else 6000
+        self._hide_timer.start(ms)
+
+
+class SettingsDialog(QDialog):
+    """Full macOS-Freefall-parity Settings modal with sidebar navigation."""
+
+    def __init__(self, settings: AppSettings, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Freefall Settings")
+        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.WindowStaysOnTopHint)
+        self._settings = settings
+        ac, hov = _accent_pair(settings.accent_color)
+
+        self.setStyleSheet(
+            build_qss(ac)
+            + f"""
+            QDialog {{
+                background-color: #0D1017;
+                border: 1px solid rgba(255, 255, 255, 0.12);
+            }}
+            QListWidget {{
+                background-color: rgba(255, 255, 255, 0.025);
+                border: 1px solid rgba(255, 255, 255, 0.07);
+                border-radius: 12px;
+                padding: 6px;
+                outline: none;
+            }}
+            QListWidget::item {{
+                padding: 9px 12px;
+                border-radius: 8px;
+                color: #B4BCCF;
+                font-size: 12px;
+                font-weight: 500;
+            }}
+            QListWidget::item:selected {{
+                background-color: {_rgba(ac, 0.24)};
+                color: #FFFFFF;
+                font-weight: 600;
+            }}
+            QListWidget::item:hover:!selected {{
+                background-color: rgba(255, 255, 255, 0.05);
+            }}
+            """
+        )
+        self.setFixedSize(630, 495)
+        from PySide6.QtGui import QGuiApplication
+
+        scr = QGuiApplication.primaryScreen()
+        if scr is not None:
+            g = scr.availableGeometry()
+            self.move(g.x() + (g.width() - self.width()) // 2, g.y() + (g.height() - self.height()) // 2)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 16, 16, 14)
+        root.setSpacing(12)
+
+        body = QHBoxLayout()
+        body.setSpacing(14)
+
+        self._nav = QListWidget()
+        self._nav.setFixedWidth(154)
+        for name in ("General", "Models", "Capture", "Voice & Audio", "Safety & Overlay"):
+            self._nav.addItem(QListWidgetItem(name))
+
+        self._stack = QStackedWidget()
+        body.addWidget(self._nav)
+        body.addWidget(self._stack, 1)
+        root.addLayout(body, 1)
+
+        self._build_pages(settings)
+        self._nav.currentRowChanged.connect(self._stack.setCurrentIndex)
+        self._nav.setCurrentRow(0)
+
+        # Footer
+        foot = QHBoxLayout()
+        reset_btn = QPushButton("Reset Defaults")
+        reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        reset_btn.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.10); "
+            "border-radius: 8px; padding: 7px 12px; font-size: 12px; color: #B4BCCF; }"
+            "QPushButton:hover { background: rgba(255,255,255,0.09); color: #FFFFFF; }"
+        )
+        reset_btn.clicked.connect(self._reset_defaults)
+
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        cancel_btn.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.12); "
+            "border-radius: 8px; padding: 7px 15px; font-size: 12px; }"
+            "QPushButton:hover { background: rgba(255,255,255,0.12); }"
+        )
+        cancel_btn.clicked.connect(self.reject)
+
+        save_btn = QPushButton("Save & Apply")
+        save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        save_btn.setStyleSheet(
+            f"QPushButton {{ background: {ac}; border: none; border-radius: 8px; padding: 7px 18px; "
+            f"font-size: 12px; font-weight: 600; color: #FFFFFF; }}"
+            f"QPushButton:hover {{ background: {hov}; }}"
+        )
+        save_btn.clicked.connect(self.accept)
+
+        foot.addWidget(reset_btn)
+        foot.addStretch(1)
+        foot.addWidget(cancel_btn)
+        foot.addWidget(save_btn)
+        root.addLayout(foot)
+
+    def _page_shell(self, title: str, subtitle: str) -> tuple[QWidget, QFormLayout, QVBoxLayout]:
+        page = QWidget()
+        vbox = QVBoxLayout(page)
+        vbox.setContentsMargins(6, 4, 6, 4)
+        vbox.setSpacing(12)
+
+        hdr = QLabel(title)
+        hdr.setStyleSheet("font-size: 16px; font-weight: 700; color: #F4F5F8;")
+        sub = QLabel(subtitle)
+        sub.setWordWrap(True)
+        sub.setStyleSheet("font-size: 11px; color: #8A93AA;")
+        vbox.addWidget(hdr)
+        vbox.addWidget(sub)
+
+        form = QFormLayout()
+        form.setSpacing(10)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        vbox.addLayout(form)
+        vbox.addStretch(1)
+        return page, form, vbox
+
+    def _build_pages(self, s: AppSettings) -> None:
+        # 1. General
+        p_gen, f_gen, v_gen = self._page_shell(
+            "General",
+            "Global hotkey, default interaction mode, and modular panel layout.",
+        )
+        self._default_mode = QComboBox()
+        for label, val in (
+            ("Freefall Live (Real-Time Voice + Vision)", "live"),
+            ("Planner (Turn-Based Multi-Step)", "planner"),
+            ("Dry-Run (Preview Commands Only)", "dry-run"),
+        ):
+            self._default_mode.addItem(label, val)
+        self._default_mode.setCurrentIndex(max(0, self._default_mode.findData(s.default_mode)))
+        f_gen.addRow("Default mode", self._default_mode)
+
+        self._hotkey = QLineEdit(s.hotkey)
+        f_gen.addRow("Global hotkey", self._hotkey)
+
+        self._ptt = QCheckBox("Push-to-talk (hold hotkey while speaking instead of toggle)")
+        self._ptt.setChecked(s.push_to_talk)
+        self._show_tx = QCheckBox("Show Transcript & Plan section")
+        self._show_tx.setChecked(s.show_transcript)
+        self._show_log = QCheckBox("Show Live Log section")
+        self._show_log.setChecked(s.show_live_log)
+        self._show_prev = QCheckBox("Show Screen Preview thumbnail")
+        self._show_prev.setChecked(s.show_preview)
+        self._use_uia = QCheckBox("Use Windows UI Automation (~15 ms local grounding)")
+        self._use_uia.setChecked(s.use_uia)
+        self._instant_cmds = QCheckBox("Enable zero-LLM Instant Commands (open, scroll, tabs, zoom)")
+        self._instant_cmds.setChecked(s.instant_commands)
+
+        v_gen.insertWidget(v_gen.count() - 1, self._ptt)
+        v_gen.insertWidget(v_gen.count() - 1, self._show_tx)
+        v_gen.insertWidget(v_gen.count() - 1, self._show_log)
+        v_gen.insertWidget(v_gen.count() - 1, self._show_prev)
+        v_gen.insertWidget(v_gen.count() - 1, self._use_uia)
+        v_gen.insertWidget(v_gen.count() - 1, self._instant_cmds)
+        self._stack.addWidget(p_gen)
+
+        # 2. Models
+        p_mod, f_mod, _ = self._page_shell(
+            "Models & Budgets",
+            "Select Gemini models for Live mode, click grounding, and multi-step planning.",
+        )
+        self._model = QComboBox()
+        self._model.setEditable(True)
+        for m in ("gemini:gemini-4-hydrogen", "gemini:gemini-3.5-flash-lite", "gemini:gemini-4-neon"):
+            self._model.addItem(m)
+        self._model.setCurrentText(s.provider)
+        f_mod.addRow("Planner model", self._model)
+
+        self._live_model = QComboBox()
+        self._live_model.setEditable(True)
+        for lm in ("gemini-4-live", "gemini-3.8-live"):
+            self._live_model.addItem(lm)
+        self._live_model.setCurrentText(s.live_model)
+        f_mod.addRow("Live voice model", self._live_model)
+
+        self._grounder = QComboBox()
+        self._grounder.setEditable(True)
+        for g in ("gemini:gemini-3.5-flash-lite", "gemini-computer-use:gemini-3.5-flash-lite", "gemini:gemini-4-hydrogen"):
+            self._grounder.addItem(g)
+        self._grounder.setCurrentText(s.grounder)
+        f_mod.addRow("Click grounder", self._grounder)
+
+        self._max_turns = QSpinBox()
+        self._max_turns.setRange(4, 60)
+        self._max_turns.setValue(int(s.max_turns))
+        f_mod.addRow("Max turns", self._max_turns)
+
+        self._max_tokens = QSpinBox()
+        self._max_tokens.setRange(600, 16384)
+        self._max_tokens.setSingleStep(512)
+        self._max_tokens.setValue(int(s.max_tokens))
+        f_mod.addRow("Max tokens", self._max_tokens)
+
+        self._max_seconds = QSpinBox()
+        self._max_seconds.setRange(30, 900)
+        self._max_seconds.setSingleStep(30)
+        self._max_seconds.setValue(int(s.max_seconds))
+        f_mod.addRow("Task timeout (s)", self._max_seconds)
+
+        self._app_timeout = QDoubleSpinBox()
+        self._app_timeout.setRange(0.2, 5.0)
+        self._app_timeout.setSingleStep(0.1)
+        self._app_timeout.setValue(float(s.app_response_timeout_s))
+        f_mod.addRow("Settle wait (s)", self._app_timeout)
+        self._stack.addWidget(p_mod)
+
+        # 3. Capture
+        p_cap, f_cap, _ = self._page_shell(
+            "Screen Capture",
+            "Choose which display to capture and tune frame size and rate.",
+        )
+        self._display = QComboBox()
+        self._display.addItem("Follow cursor (Display 0)", 0)
+        for idx, d in enumerate(list_displays() or [], 1):
+            tag = "Primary" if d.is_main else f"({int(d.x)},{int(d.y)})"
+            self._display.addItem(f"Display {idx} · {int(d.width_pt)}×{int(d.height_pt)} {tag}", idx)
+        self._display.setCurrentIndex(max(0, self._display.findData(int(s.display))))
+        f_cap.addRow("Target display", self._display)
+
+        self._max_edge = QComboBox()
+        for edge in (1024, 1280, 1600, 1920):
+            self._max_edge.addItem(f"{edge} px", edge)
+        self._max_edge.setCurrentIndex(max(0, self._max_edge.findData(int(s.max_edge))))
+        f_cap.addRow("Max frame width", self._max_edge)
+
+        self._fps = QDoubleSpinBox()
+        self._fps.setRange(1.0, 15.0)
+        self._fps.setSingleStep(1.0)
+        self._fps.setValue(float(s.fps))
+        f_cap.addRow("Capture FPS", self._fps)
+
+        self._jpeg_q = QSpinBox()
+        self._jpeg_q.setRange(40, 95)
+        self._jpeg_q.setValue(int(s.jpeg_quality))
+        f_cap.addRow("JPEG quality", self._jpeg_q)
+
+        self._change_thr = QDoubleSpinBox()
+        self._change_thr.setRange(0.2, 10.0)
+        self._change_thr.setSingleStep(0.2)
+        self._change_thr.setValue(float(s.change_threshold))
+        f_cap.addRow("Change threshold", self._change_thr)
+        self._stack.addWidget(p_cap)
+
+        # 4. Voice & Audio
+        p_aud, f_aud, v_aud = self._page_shell(
+            "Voice & Audio",
+            "Configure Gemini Live talkback, speech detection, and audio devices.",
+        )
+        self._voice = QCheckBox("Enable agent voice talkback (Gemini Live audio)")
+        self._voice.setChecked(s.voice_enabled)
+        v_aud.insertWidget(2, self._voice)
+
+        self._silence_ms = QSpinBox()
+        self._silence_ms.setRange(150, 1500)
+        self._silence_ms.setSingleStep(50)
+        self._silence_ms.setValue(int(s.live_silence_ms))
+        f_aud.addRow("End-of-speech silence (ms)", self._silence_ms)
+
+        self._stt_lang = QLineEdit(s.stt_language)
+        self._stt_lang.setPlaceholderText("auto (or ISO code: en, es, fr, ja…)")
+        f_aud.addRow("Spoken language", self._stt_lang)
+
+        in_devs, out_devs = list_audio_devices()
+        self._in_dev = QComboBox()
+        self._in_dev.addItem("System Default", "")
+        for d in in_devs:
+            self._in_dev.addItem(d, d)
+        self._in_dev.setCurrentIndex(max(0, self._in_dev.findData(s.input_device)))
+        f_aud.addRow("Microphone", self._in_dev)
+
+        self._out_dev = QComboBox()
+        self._out_dev.addItem("System Default", "")
+        for d in out_devs:
+            self._out_dev.addItem(d, d)
+        self._out_dev.setCurrentIndex(max(0, self._out_dev.findData(s.output_device)))
+        f_aud.addRow("Speaker", self._out_dev)
+        self._stack.addWidget(p_aud)
+
+        # 5. Safety & Overlay
+        p_saf, f_saf, v_saf = self._page_shell(
+            "Safety & Overlay",
+            "Control confirmations, on-screen drawings, click trails, and accent color.",
+        )
+        self._confirm = QCheckBox("Confirm before destructive / Enter actions in Planner")
+        self._confirm.setChecked(s.confirm_destructive)
+        self._proactive_ask = QCheckBox("Show interactive 'Freefall Asks' prompt cards before posting/sending")
+        self._proactive_ask.setChecked(s.proactive_ask)
+        self._app_notes = QCheckBox("Use per-app notes (~/.freefall/app-notes.json)")
+        self._app_notes.setChecked(s.app_notes)
+        self._overlay = QCheckBox("Enable transparent per-monitor screen overlay")
+        self._overlay.setChecked(s.overlay_enabled)
+        self._click_trail = QCheckBox("Show target rings and cursor trail before clicks")
+        self._click_trail.setChecked(s.show_click_trail)
+
+        for cb in (self._confirm, self._proactive_ask, self._app_notes, self._overlay, self._click_trail):
+            v_saf.insertWidget(v_saf.count() - 1, cb)
+
+        self._risk_thr = QDoubleSpinBox()
+        self._risk_thr.setRange(0.1, 0.95)
+        self._risk_thr.setSingleStep(0.05)
+        self._risk_thr.setValue(float(s.risk_threshold))
+        f_saf.addRow("Risk threshold", self._risk_thr)
+
+        self._draw_dur = QDoubleSpinBox()
+        self._draw_dur.setRange(2.0, 30.0)
+        self._draw_dur.setSingleStep(0.5)
+        self._draw_dur.setValue(float(s.draw_duration_s))
+        f_saf.addRow("Drawing fade (s)", self._draw_dur)
+
+        self._accent_box = QComboBox()
+        for name, hex_c in ACCENT_PRESETS:
+            self._accent_box.addItem(f"{name} ({hex_c})", hex_c)
+        idx = self._accent_box.findData(s.accent_color.upper())
+        if idx < 0:
+            for i, (_n, hc) in enumerate(ACCENT_PRESETS):
+                if hc.lower() == s.accent_color.lower():
+                    idx = i
+                    break
+        self._accent_box.setCurrentIndex(max(0, idx))
+        f_saf.addRow("Accent color", self._accent_box)
+        self._stack.addWidget(p_saf)
+
+    def _reset_defaults(self) -> None:
+        d = AppSettings()
+        self._default_mode.setCurrentIndex(max(0, self._default_mode.findData(d.default_mode)))
+        self._hotkey.setText(d.hotkey)
+        self._ptt.setChecked(d.push_to_talk)
+        self._show_tx.setChecked(d.show_transcript)
+        self._show_log.setChecked(d.show_live_log)
+        self._show_prev.setChecked(d.show_preview)
+        self._use_uia.setChecked(d.use_uia)
+        self._instant_cmds.setChecked(d.instant_commands)
+        self._model.setCurrentText(d.provider)
+        self._live_model.setCurrentText(d.live_model)
+        self._grounder.setCurrentText(d.grounder)
+        self._max_turns.setValue(d.max_turns)
+        self._max_tokens.setValue(d.max_tokens)
+        self._max_seconds.setValue(int(d.max_seconds))
+        self._app_timeout.setValue(d.app_response_timeout_s)
+        self._display.setCurrentIndex(max(0, self._display.findData(d.display)))
+        self._max_edge.setCurrentIndex(max(0, self._max_edge.findData(d.max_edge)))
+        self._fps.setValue(d.fps)
+        self._jpeg_q.setValue(d.jpeg_quality)
+        self._change_thr.setValue(d.change_threshold)
+        self._voice.setChecked(d.voice_enabled)
+        self._silence_ms.setValue(d.live_silence_ms)
+        self._stt_lang.setText(d.stt_language)
+        self._in_dev.setCurrentIndex(0)
+        self._out_dev.setCurrentIndex(0)
+        self._confirm.setChecked(d.confirm_destructive)
+        self._proactive_ask.setChecked(d.proactive_ask)
+        self._app_notes.setChecked(d.app_notes)
+        self._overlay.setChecked(d.overlay_enabled)
+        self._click_trail.setChecked(d.show_click_trail)
+        self._risk_thr.setValue(d.risk_threshold)
+        self._draw_dur.setValue(d.draw_duration_s)
+        self._accent_box.setCurrentIndex(0)
+
+    def updated_settings(self) -> AppSettings:
+        return AppSettings(
+            default_mode=str(self._default_mode.currentData() or "live"),
+            hotkey=self._hotkey.text().strip() or "Ctrl+Alt+Space",
+            push_to_talk=self._ptt.isChecked(),
+            show_transcript=self._show_tx.isChecked(),
+            show_live_log=self._show_log.isChecked(),
+            show_preview=self._show_prev.isChecked(),
+            panel_collapsed=self._settings.panel_collapsed,
+            use_uia=self._use_uia.isChecked(),
+            instant_commands=self._instant_cmds.isChecked(),
+            provider=self._model.currentText().strip() or "gemini:gemini-4-hydrogen",
+            live_model=self._live_model.currentText().strip() or "gemini-4-live",
+            grounder=self._grounder.currentText().strip() or "gemini:gemini-3.5-flash-lite",
+            max_turns=int(self._max_turns.value()),
+            max_tokens=int(self._max_tokens.value()),
+            max_seconds=float(self._max_seconds.value()),
+            app_response_timeout_s=float(self._app_timeout.value()),
+            display=int(self._display.currentData() if self._display.currentData() is not None else 1),
+            max_edge=int(self._max_edge.currentData() or 1280),
+            fps=float(self._fps.value()),
+            jpeg_quality=int(self._jpeg_q.value()),
+            change_threshold=float(self._change_thr.value()),
+            voice_enabled=self._voice.isChecked(),
+            live_silence_ms=int(self._silence_ms.value()),
+            stt_language=self._stt_lang.text().strip(),
+            input_device=str(self._in_dev.currentData() or ""),
+            output_device=str(self._out_dev.currentData() or ""),
+            confirm_destructive=self._confirm.isChecked(),
+            risk_threshold=float(self._risk_thr.value()),
+            proactive_ask=self._proactive_ask.isChecked(),
+            app_notes=self._app_notes.isChecked(),
+            overlay_enabled=self._overlay.isChecked(),
+            show_click_trail=self._click_trail.isChecked(),
+            accent_color=str(self._accent_box.currentData() or "#6366F1"),
+            draw_duration_s=float(self._draw_dur.value()),
+        )
+
+
+class TrayController:
+    """System tray icon, left-click visibility toggle, and right-click Freefall menu."""
+
+    def __init__(self, app_obj) -> None:
+        self._accent = "#6366F1"
+        self._state = "idle"
+        self.tray = QSystemTrayIcon(make_tray_icon("idle", self._accent))
+        self.tray.setToolTip("Freefall")
+        menu = QMenu()
+        menu.setStyleSheet(
+            "QMenu { background: #11141D; border: 1px solid rgba(255,255,255,0.12); padding: 5px; border-radius: 10px; }"
+            "QMenu::item { padding: 7px 16px; color: #F4F5F8; border-radius: 6px; font-size: 12px; }"
+            "QMenu::item:selected { background: #6366F1; }"
+            "QMenu::separator { height: 1px; background: rgba(255,255,255,0.08); margin: 4px 8px; }"
+        )
+        self._menu = menu
+        self.act_listen = QAction("Toggle Freefall Live", menu)
+        self.act_show_hide = QAction("Show / Hide Freefall", menu)
+        self.act_toggle_log = QAction("Show / Hide Live Log", menu)
+        self.act_pen = QAction("Toggle Screen Pen", menu)
+        self.act_clear_ink = QAction("Clear Screen Ink", menu)
+        self.act_settings = QAction("Settings…", menu)
+        self.act_open_runs = QAction("Open Runs Folder", menu)
+        self.act_stop = QAction("Stop Everything (Esc×2)", menu)
+        self.act_quit = QAction("Quit Freefall", menu)
+
+        menu.addAction(self.act_listen)
+        menu.addAction(self.act_show_hide)
+        menu.addAction(self.act_toggle_log)
+        menu.addSeparator()
+        menu.addAction(self.act_pen)
+        menu.addAction(self.act_clear_ink)
+        menu.addSeparator()
+        menu.addAction(self.act_settings)
+        menu.addAction(self.act_open_runs)
+        menu.addSeparator()
+        menu.addAction(self.act_stop)
+        menu.addAction(self.act_quit)
+
+        self.tray.setContextMenu(menu)
+        self.tray.show()
+
+    def set_accent(self, accent_hex: str) -> None:
+        self._accent = accent_hex
+        ac, _ = _accent_pair(accent_hex)
+        self._menu.setStyleSheet(
+            f"QMenu {{ background: #11141D; border: 1px solid rgba(255,255,255,0.12); padding: 5px; border-radius: 10px; }}"
+            f"QMenu::item {{ padding: 7px 16px; color: #F4F5F8; border-radius: 6px; font-size: 12px; }}"
+            f"QMenu::item:selected {{ background: {ac}; }}"
+            f"QMenu::separator {{ height: 1px; background: rgba(255,255,255,0.08); margin: 4px 8px; }}"
+        )
+        self.set_state(self._state)
+
+    def set_state(self, state: str) -> None:
+        self._state = state
+        self.tray.setIcon(make_tray_icon(state, self._accent))
+        self.tray.setToolTip(f"Freefall · {state.title()}")

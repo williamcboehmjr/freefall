@@ -1,0 +1,388 @@
+"""Subprocess wrapper around freefall.cli run with live JSONL tailing and verification loop."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtCore import QObject, Signal
+
+from .settings import AppSettings, FREEFALL_PYTHON, RUNS_DIR, get_gemini_api_key, write_freefall_toml
+from .verifier import capture_display_jpeg, decompose_task, verify_completion
+
+_CMD_RE = re.compile(r"^\[\s*[\d.]+\]\s+cmd\s+(\d+)\.(\d+)\s+(.+)$")
+_TURN_RE = re.compile(r"^\[\s*[\d.]+\]\s+turn\s+(\d+):")
+_POSTED_XY_RE = re.compile(r"mouse_(?:move|down|up)\(([-\d.]+),([-\d.]+)\)")
+_RESULT_RE = re.compile(r"^\[\s*[\d.]+\]\s+result:\s*(.+)$")
+
+
+def _continuation_guidance(missing: list[str], task: str) -> str:
+    joined = " ".join(missing).lower() + " " + task.lower()
+    tips: list[str] = []
+    if "docs" in joined or "gemini" in joined or "image" in joined or "picture" in joined:
+        tips.append(
+            "In Google Docs: to generate and insert an image via Gemini, click the 'Insert' menu at the top toolbar, "
+            "hover 'Image', and click 'Generate an image' (or click the Gemini 'Help me create an image' / sparkle button). "
+            "Type a clear prompt for the image, click Create/Generate, wait 8-15 seconds for the image previews to finish loading, "
+            "then click the generated image or 'Insert' button to place it into the document."
+        )
+    if "heading" in joined:
+        tips.append(
+            "Use Google Docs heading shortcuts (Ctrl+Alt+1 for Heading 1, Ctrl+Alt+2 for Heading 2, Ctrl+Alt+0 for normal text) "
+            "or the Styles dropdown on the toolbar."
+        )
+    return " ".join(tips)
+
+
+class FreefallRunner(QObject):
+    """Runs freefall.cli in a background thread, streams JSONL/stdout, and verifies completion."""
+
+    state_changed = Signal(str)  # idle | listening | thinking | acting
+    checklist_updated = Signal(list)  # list[dict(step, done, note)]
+    command_executed = Signal(dict)  # {turn, cmd, x, y, label, timing_ms}
+    log_entry = Signal(str, str)  # kind, text
+    screenshot_updated = Signal(bytes)
+    finished = Signal(bool, str, list)  # complete, summary, missing
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._proc: subprocess.Popen[str] | None = None
+        self._cancel = False
+        self._running = False
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+
+    @property
+    def is_running(self) -> bool:
+        return self._running
+
+    def start_task(self, task: str, settings: AppSettings) -> None:
+        if self._running:
+            self.log_entry.emit("warn", "A task is already running. Press Esc twice to stop it.")
+            return
+        clean = task.strip()
+        if not clean:
+            return
+        self._cancel = False
+        self._running = True
+        self._thread = threading.Thread(
+            target=self._run_loop,
+            args=(clean, settings),
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        """Kill switch: stop subprocess and abort continuation loop immediately."""
+        self._cancel = True
+        with self._lock:
+            proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        self.log_entry.emit("warn", "Kill switch triggered: stopped Freefall.")
+
+    def _run_loop(self, task: str, settings: AppSettings) -> None:
+        try:
+            self.state_changed.emit("thinking")
+            self.log_entry.emit("task", task)
+
+            checklist_box: dict[str, list[str]] = {"steps": [task.strip()]}
+            decomp_done = threading.Event()
+
+            def _bg_decompose() -> None:
+                try:
+                    steps = decompose_task(task)
+                    checklist_box["steps"] = steps
+                    self.checklist_updated.emit([{"step": s, "done": False, "note": ""} for s in steps])
+                    self.log_entry.emit("plan", "Checklist: " + " | ".join(steps))
+                finally:
+                    decomp_done.set()
+
+            threading.Thread(target=_bg_decompose, daemon=True).start()
+
+            toml_path = write_freefall_toml(settings)
+            current_prompt = (
+                f"{task}\n\n"
+                "Complete every part of the request and only call `done` once every part is visibly complete on screen."
+            )
+
+            max_attempts = 3
+            last_result_line = ""
+            final_check: dict[str, Any] = {"complete": False, "items": [], "missing": checklist_box["steps"]}
+
+            for attempt in range(1, max_attempts + 1):
+                if self._cancel:
+                    break
+                if attempt > 1:
+                    self.log_entry.emit("plan", f"Continuation pass {attempt}/{max_attempts}...")
+                self.state_changed.emit("thinking")
+                last_result_line = self._execute_single_cli(current_prompt, toml_path, settings)
+                if self._cancel:
+                    break
+
+                decomp_done.wait(timeout=5.0)
+                checklist = checklist_box["steps"]
+
+                if len(checklist) <= 1 and last_result_line.startswith("done"):
+                    summary = last_result_line or "Completed."
+                    self.checklist_updated.emit([{"step": s, "done": True, "note": "done"} for s in checklist])
+                    self.log_entry.emit("done", f"Completed: {summary}")
+                    self.state_changed.emit("idle")
+                    self.finished.emit(True, summary, [])
+                    return
+
+                time.sleep(0.3)
+                try:
+                    shot_bytes = capture_display_jpeg(settings.display)
+                    self.screenshot_updated.emit(shot_bytes)
+                except Exception as exc:
+                    self.log_entry.emit("warn", f"Screenshot capture failed: {exc}")
+                    shot_bytes = b""
+
+                if not shot_bytes:
+                    break
+
+                self.state_changed.emit("thinking")
+                self.log_entry.emit("plan", "Verifying screen state against checklist...")
+                final_check = verify_completion(task, checklist, shot_bytes)
+                self.checklist_updated.emit(final_check.get("items", []))
+
+                if final_check.get("complete"):
+                    summary = last_result_line or "All checklist steps verified on screen."
+                    self.log_entry.emit("done", f"Verified complete: {summary}")
+                    self.state_changed.emit("idle")
+                    self.finished.emit(True, summary, [])
+                    return
+
+                missing = final_check.get("missing") or []
+                self.log_entry.emit("warn", "Incomplete steps: " + "; ".join(missing))
+                if attempt >= max_attempts:
+                    break
+
+                next_instr = final_check.get("next_instruction") or (
+                    "Complete these remaining steps: " + "; ".join(missing)
+                )
+                extra = _continuation_guidance(missing, task)
+                current_prompt = (
+                    f"Original goal: {task}\n"
+                    f"These steps are STILL MISSING on screen: {'; '.join(missing)}.\n"
+                    f"Next steps to perform right now from the current screen: {next_instr}\n"
+                    + (f"Guidance: {extra}\n" if extra else "")
+                    + "Do not redo steps that are already finished unless needed. Complete the missing steps."
+                )
+
+            if self._cancel:
+                self.state_changed.emit("idle")
+                self.finished.emit(False, "Stopped by user (Esc twice).", [])
+                return
+
+            missing = final_check.get("missing") or ["Task could not be verified complete."]
+            summary = "Stopped with incomplete steps: " + "; ".join(missing)
+            self.log_entry.emit("warn", summary)
+            self.state_changed.emit("idle")
+            self.finished.emit(False, summary, missing)
+        except Exception as exc:
+            self.log_entry.emit("error", f"Runner error: {exc}")
+            self.state_changed.emit("idle")
+            self.finished.emit(False, f"Error: {exc}", [str(exc)])
+        finally:
+            self._running = False
+
+    def _execute_single_cli(self, prompt: str, toml_path: Path, settings: AppSettings) -> str:
+        env = os.environ.copy()
+        api_key = get_gemini_api_key()
+        if api_key:
+            env["GEMINI_API_KEY"] = api_key
+        env["PYTHONUNBUFFERED"] = "1"
+
+        cmd = [
+            str(FREEFALL_PYTHON),
+            "-B",
+            "-m",
+            "freefall.cli",
+            "run",
+            "--config",
+            str(toml_path),
+            "--provider",
+            settings.provider,
+            "--display",
+            str(settings.display),
+            "--runs-dir",
+            str(RUNS_DIR),
+            "--text",
+            prompt,
+        ]
+        if settings.default_mode == "dry-run":
+            cmd.append("--dry-run")
+            cmd.append("--no-tap")
+        else:
+            cmd.extend(["--live", "--yes-live"])
+        if getattr(settings, "stt_language", ""):
+            cmd.extend(["--stt-language", settings.stt_language])
+        if not settings.confirm_destructive:
+            cmd.append("--no-confirm")
+
+        before_files = {p.name for p in RUNS_DIR.glob("*.jsonl")} if RUNS_DIR.exists() else set()
+        stop_tail = threading.Event()
+        tail_thread = threading.Thread(
+            target=self._tail_jsonl,
+            args=(before_files, stop_tail),
+            daemon=True,
+        )
+        tail_thread.start()
+
+        shot_stop = threading.Event()
+        shot_thread = threading.Thread(
+            target=self._periodic_shots,
+            args=(settings.display, shot_stop),
+            daemon=True,
+        )
+        shot_thread.start()
+
+        last_result = ""
+        last_cmd_text = ""
+        last_turn = 0
+
+        try:
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                env=env,
+                creationflags=creation_flags,
+            )
+            with self._lock:
+                self._proc = proc
+
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                if self._cancel:
+                    break
+                line = raw_line.rstrip("\r\n")
+                if not line:
+                    continue
+
+                if m_turn := _TURN_RE.match(line):
+                    last_turn = int(m_turn.group(1))
+                    self.state_changed.emit("thinking")
+                    self.log_entry.emit("turn", f"Turn {last_turn} planning...")
+                elif m_cmd := _CMD_RE.match(line):
+                    last_turn = int(m_cmd.group(1))
+                    last_cmd_text = m_cmd.group(3).strip()
+                    self.state_changed.emit("acting")
+                    self.log_entry.emit("cmd", f"{last_turn}.{m_cmd.group(2)}  {last_cmd_text}")
+                    if not last_cmd_text.startswith(("click", "move", "double", "drag", "scroll")):
+                        self.command_executed.emit(
+                            {"turn": last_turn, "cmd": last_cmd_text, "x": None, "y": None, "label": last_cmd_text[:48]}
+                        )
+                elif "posted:" in line:
+                    m_xy = _POSTED_XY_RE.search(line)
+                    if m_xy:
+                        gx, gy = float(m_xy.group(1)), float(m_xy.group(2))
+                        self.command_executed.emit(
+                            {
+                                "turn": last_turn,
+                                "cmd": last_cmd_text,
+                                "x": gx,
+                                "y": gy,
+                                "label": last_cmd_text[:48] or "click",
+                            }
+                        )
+                elif m_res := _RESULT_RE.match(line):
+                    last_result = m_res.group(1).strip()
+                    self.log_entry.emit("result", last_result)
+                elif "error" in line.lower() or "refusing" in line.lower():
+                    self.log_entry.emit("warn", line)
+
+            proc.wait(timeout=5)
+        finally:
+            stop_tail.set()
+            shot_stop.set()
+            tail_thread.join(timeout=1.5)
+            shot_thread.join(timeout=1.0)
+            with self._lock:
+                self._proc = None
+
+        return last_result
+
+    def _periodic_shots(self, display: int, stop_ev: threading.Event) -> None:
+        while not stop_ev.is_set() and not self._cancel:
+            try:
+                jpeg = capture_display_jpeg(display, max_width=960, quality=72)
+                self.screenshot_updated.emit(jpeg)
+            except Exception:
+                pass
+            stop_ev.wait(1.5)
+
+    def _tail_jsonl(self, before_files: set[str], stop_ev: threading.Event) -> None:
+        target: Path | None = None
+        while not stop_ev.is_set() and target is None:
+            if RUNS_DIR.exists():
+                candidates = [p for p in RUNS_DIR.glob("*.jsonl") if p.name not in before_files]
+                if candidates:
+                    target = max(candidates, key=lambda p: p.stat().st_mtime)
+                    break
+            stop_ev.wait(0.15)
+        if target is None:
+            return
+
+        self.log_entry.emit("meta", f"Tailing {target.name}")
+        pos = 0
+        while True:
+            try:
+                with target.open("r", encoding="utf-8", errors="replace") as fh:
+                    fh.seek(pos)
+                    while line := fh.readline():
+                        pos = fh.tell()
+                        self._handle_jsonl_line(line)
+            except Exception:
+                pass
+            if stop_ev.is_set():
+                break
+            stop_ev.wait(0.15)
+
+    def _handle_jsonl_line(self, raw: str) -> None:
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            return
+        typ = obj.get("type")
+        if typ == "turn_done":
+            turn = obj.get("turn")
+            cmds = obj.get("commands")
+            ttft = obj.get("ttft_ms")
+            ttft_s = f" ({ttft:.0f}ms)" if isinstance(ttft, (int, float)) else ""
+            if cmds == 0:
+                self.log_entry.emit("warn", f"Turn {turn} emitted 0 commands{ttft_s}")
+            else:
+                self.log_entry.emit("meta", f"Turn {turn}: {cmds} cmd(s){ttft_s}")
+        elif typ == "timing":
+            clocks = obj.get("clocks") or {}
+            tot = clocks.get("total")
+            cmd_str = obj.get("command", "")
+            if isinstance(tot, (int, float)) and cmd_str:
+                self.log_entry.emit("timing", f"  {cmd_str} [{tot:.0f} ms]")
+        elif typ == "run_done":
+            status = obj.get("status", "")
+            turns = obj.get("turns", 0)
+            cmds = obj.get("commands", 0)
+            self.log_entry.emit("meta", f"Run ended: {status} ({turns} turns, {cmds} cmds)")

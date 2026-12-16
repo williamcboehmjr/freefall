@@ -1,0 +1,166 @@
+"""Persistent settings, Freefall TOML config generation, audio enumeration, and safe API key lookup."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+GUI_DIR = Path(__file__).resolve().parent
+FREEFALL_ROOT = GUI_DIR.parent
+RUNS_DIR = FREEFALL_ROOT / "runs"
+SETTINGS_PATH = GUI_DIR / "settings.json"
+FREEFALL_TOML_PATH = GUI_DIR / "freefall.toml"
+_MSI_PYTHON = Path(r"C:\Program Files\Freefall\brain\python\python.exe")
+FREEFALL_PYTHON = _MSI_PYTHON if _MSI_PYTHON.is_file() else Path(sys.executable)
+
+
+@dataclass
+class AppSettings:
+    # General & UI
+    default_mode: str = "live"  # live | planner | dry-run
+    hotkey: str = "Ctrl+Alt+Space"
+    push_to_talk: bool = False
+    show_transcript: bool = True
+    show_live_log: bool = True
+    show_preview: bool = True
+    panel_collapsed: bool = False
+    use_uia: bool = True
+    instant_commands: bool = True
+
+    # Models
+    provider: str = "gemini:gemini-4-hydrogen"
+    live_model: str = "gemini-4-live"
+    grounder: str = "gemini:gemini-3.5-flash-lite"
+    max_turns: int = 20
+    max_tokens: int = 4096
+    max_seconds: float = 300.0
+    app_response_timeout_s: float = 0.6
+
+    # Capture
+    display: int = 1  # 0 = display under cursor, 1..N = monitor index
+    max_edge: int = 1280
+    fps: float = 6.0
+    jpeg_quality: int = 74
+    change_threshold: float = 1.5
+
+    # Voice & Audio
+    voice_enabled: bool = True
+    live_silence_ms: int = 300
+    stt_language: str = ""
+    input_device: str = ""
+    output_device: str = ""
+
+    # Safety & Overlay
+    confirm_destructive: bool = False
+    risk_threshold: float = 0.6
+    proactive_ask: bool = True
+    app_notes: bool = True
+    overlay_enabled: bool = True
+    show_click_trail: bool = True
+    accent_color: str = "#6366F1"
+    draw_duration_s: float = 6.5
+
+
+def load_settings() -> AppSettings:
+    defaults = AppSettings()
+    if SETTINGS_PATH.is_file():
+        try:
+            raw = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for key, val in raw.items():
+                    if hasattr(defaults, key):
+                        setattr(defaults, key, val)
+        except Exception:
+            pass
+    return defaults
+
+
+def save_settings(settings: AppSettings) -> None:
+    GUI_DIR.mkdir(parents=True, exist_ok=True)
+    SETTINGS_PATH.write_text(json.dumps(asdict(settings), indent=2), encoding="utf-8")
+    write_freefall_toml(settings)
+
+
+def write_freefall_toml(settings: AppSettings) -> Path:
+    """Write Freefall TOML config consumed by freefall.cli run --config."""
+    GUI_DIR.mkdir(parents=True, exist_ok=True)
+    RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    runs_escaped = str(RUNS_DIR).replace("\\", "\\\\")
+    lang_escaped = str(settings.stt_language or "").replace('"', "")
+    toml_text = (
+        f"max_turns = {int(settings.max_turns)}\n"
+        f"max_tokens = {int(settings.max_tokens)}\n"
+        f"max_seconds = {float(settings.max_seconds):.1f}\n"
+        f"display = {int(settings.display)}\n"
+        f"max_edge = {int(settings.max_edge)}\n"
+        f"fps = {float(settings.fps):.1f}\n"
+        f"jpeg_quality = {int(settings.jpeg_quality)}\n"
+        f"change_threshold = {float(settings.change_threshold):.2f}\n"
+        f"app_response_timeout_s = {float(settings.app_response_timeout_s):.2f}\n"
+        f"confirmations = {'true' if settings.confirm_destructive else 'false'}\n"
+        f"risk_threshold = {float(settings.risk_threshold):.2f}\n"
+        f'stt_language = "{lang_escaped}"\n'
+        f"live_silence_ms = {int(settings.live_silence_ms)}\n"
+        f"app_notes = {'true' if settings.app_notes else 'false'}\n"
+        f'runs_dir = "{runs_escaped}"\n'
+    )
+    FREEFALL_TOML_PATH.write_text(toml_text, encoding="utf-8")
+    return FREEFALL_TOML_PATH
+
+
+def list_audio_devices() -> tuple[list[str], list[str]]:
+    """Return unique (input_device_names, output_device_names) without failing if PortAudio complains."""
+    try:
+        import sounddevice as sd
+
+        inputs: list[str] = []
+        outputs: list[str] = []
+        for dev in sd.query_devices():
+            name = str(dev.get("name") or "").strip()
+            if not name:
+                continue
+            if int(dev.get("max_input_channels") or 0) > 0 and name not in inputs:
+                inputs.append(name)
+            if int(dev.get("max_output_channels") or 0) > 0 and name not in outputs:
+                outputs.append(name)
+        return inputs, outputs
+    except Exception:
+        return [], []
+
+
+def resolve_audio_device(name: str, is_input: bool) -> int | None:
+    """Resolve a saved device name back to a sounddevice index, or None for system default."""
+    clean = (name or "").strip()
+    if not clean:
+        return None
+    try:
+        import sounddevice as sd
+
+        key = "max_input_channels" if is_input else "max_output_channels"
+        for idx, dev in enumerate(sd.query_devices()):
+            if int(dev.get(key) or 0) > 0 and str(dev.get("name") or "").strip() == clean:
+                return idx
+    except Exception:
+        pass
+    return None
+
+
+def get_gemini_api_key() -> str:
+    """Read GEMINI_API_KEY from process or Windows User environment; never log or print it."""
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if key:
+        return key
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as reg_key:
+            val, _ = winreg.QueryValueEx(reg_key, "GEMINI_API_KEY")
+            if isinstance(val, str) and val.strip():
+                os.environ["GEMINI_API_KEY"] = val.strip()
+                return val.strip()
+    except Exception:
+        pass
+    return ""
