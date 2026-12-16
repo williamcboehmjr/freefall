@@ -469,6 +469,13 @@ class StatusPill(QWidget):
         self._pen_on = active
         self._style_pen_btn(active)
 
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Escape:
+            self.stop_clicked.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     def _style_pen_btn(self, on: bool) -> None:
         if on:
             self._pen_btn.setStyleSheet(
@@ -541,6 +548,13 @@ class StatusPill(QWidget):
 
     def mouseReleaseEvent(self, _event) -> None:
         self._drag_pos = None
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Escape:
+            self.stop_clicked.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 class FreefallPanel(QWidget):
@@ -952,6 +966,13 @@ class FreefallPanel(QWidget):
     def mouseReleaseEvent(self, _event) -> None:
         self._drag_pos = None
 
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Escape:
+            self.stop_clicked.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
 
 LiveLogPanel = FreefallPanel
 
@@ -1126,6 +1147,13 @@ class ActionPromptCard(QWidget):
 
     def mouseReleaseEvent(self, _event) -> None:
         self._drag_pos = None
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Escape:
+            self.stop_clicked.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 class CaptionToast(QWidget):
@@ -1501,6 +1529,8 @@ class SettingsDialog(QDialog):
         )
         self._confirm = QCheckBox("Confirm before destructive / Enter actions in Planner")
         self._confirm.setChecked(s.confirm_destructive)
+        self._mcp_drive = QCheckBox("Allow external MCP agents to drive (with safety gate)")
+        self._mcp_drive.setChecked(s.mcp_drive_consent)
         self._proactive_ask = QCheckBox("Show interactive 'Freefall Asks' prompt cards before posting/sending")
         self._proactive_ask.setChecked(s.proactive_ask)
         self._app_notes = QCheckBox("Use per-app notes (~/.freefall/app-notes.json)")
@@ -1510,7 +1540,7 @@ class SettingsDialog(QDialog):
         self._click_trail = QCheckBox("Show target rings and cursor trail before clicks")
         self._click_trail.setChecked(s.show_click_trail)
 
-        for cb in (self._confirm, self._proactive_ask, self._app_notes, self._overlay, self._click_trail):
+        for cb in (self._confirm, self._mcp_drive, self._proactive_ask, self._app_notes, self._overlay, self._click_trail):
             v_saf.insertWidget(v_saf.count() - 1, cb)
 
         self._risk_thr = QDoubleSpinBox()
@@ -1570,6 +1600,7 @@ class SettingsDialog(QDialog):
         self._in_dev.setCurrentIndex(0)
         self._out_dev.setCurrentIndex(0)
         self._confirm.setChecked(d.confirm_destructive)
+        self._mcp_drive.setChecked(d.mcp_drive_consent)
         self._proactive_ask.setChecked(d.proactive_ask)
         self._app_notes.setChecked(d.app_notes)
         self._overlay.setChecked(d.overlay_enabled)
@@ -1611,6 +1642,7 @@ class SettingsDialog(QDialog):
             input_device=str(self._in_dev.currentData() or ""),
             output_device=str(self._out_dev.currentData() or ""),
             confirm_destructive=self._confirm.isChecked(),
+            mcp_drive_consent=self._mcp_drive.isChecked(),
             risk_threshold=float(self._risk_thr.value()),
             proactive_ask=self._proactive_ask.isChecked(),
             app_notes=self._app_notes.isChecked(),
@@ -1642,6 +1674,8 @@ class TrayController:
         self.act_toggle_log = QAction("Show / Hide Live Log", menu)
         self.act_pen = QAction("Toggle Screen Pen", menu)
         self.act_clear_ink = QAction("Clear Screen Ink", menu)
+        self.act_mcp_drive = QAction("MCP Drive Consent", menu)
+        self.act_mcp_drive.setCheckable(True)
         self.act_settings = QAction("Settings…", menu)
         self.act_open_runs = QAction("Open Runs Folder", menu)
         self.act_stop = QAction("Stop Everything (Esc×2)", menu)
@@ -1654,6 +1688,7 @@ class TrayController:
         menu.addAction(self.act_pen)
         menu.addAction(self.act_clear_ink)
         menu.addSeparator()
+        menu.addAction(self.act_mcp_drive)
         menu.addAction(self.act_settings)
         menu.addAction(self.act_open_runs)
         menu.addSeparator()

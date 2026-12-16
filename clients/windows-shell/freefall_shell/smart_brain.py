@@ -1,0 +1,487 @@
+"""Hardened planner loop: command repair, zero-cmd retry, no duplicate clicks, and Decisions-API dynamic budget."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import re
+import time
+from typing import Any
+
+from PIL import Image
+
+import freefall.brain.loop as _loop_mod
+from freefall.act.executor import ExecResult, Executor
+from freefall.brain.loop import Brain, RunResult
+from freefall.commands import Command, LineParser, Parsed, quote
+from freefall.live.agent import diff_box
+from freefall.safety.gate import Verdict
+from freefall.server.dispatch import SessionBrain
+from freefall.types import DisplayGeometry, Frame
+
+from .decisions import estimate_initial_budget, evaluate_progress
+from .verifier import extract_partial_report, extract_screen_answer
+from .win_open import describe_open_windows, display_for_hwnd, foreground_display, open_target_with_hwnd
+
+_HARD_MAX_TURNS = 36
+_CLICK_TWO_NUMS = re.compile(r"^click\s+(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$|^click\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)$", re.I)
+_CLICK_PARENS = re.compile(r"^click\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)$", re.I)
+_OPEN_UNQUOTED = re.compile(r"^open\s+(?![\"'#])(.+)$", re.I)
+_QUERY_TASK_RE = re.compile(
+    r"\b(check|report|status|what|which|who|when|where|how\s+much|how\s+many|order|notifications?|find|tell\s+me|quote|verify)\b|\?",
+    re.I,
+)
+
+
+def repair_line(line: str) -> tuple[str, bool]:
+    """Repair common truncated/omitted syntax from fast planners before LineParser runs."""
+    s = line.strip()
+    if not s or s.startswith("```"):
+        return line, False
+
+    # Preserve leading bullet/numbering/backtick gently when matching
+    clean = re.sub(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)", "", s).rstrip("`").strip()
+    low = clean.lower()
+
+    if m := _CLICK_PARENS.match(clean):
+        return f"click {m.group(1)} {m.group(2)} left", True
+
+    if m := _CLICK_TWO_NUMS.match(clean):
+        x = m.group(1) or m.group(3)
+        y = m.group(2) or m.group(4)
+        return f"click {x} {y} left", True
+
+    if low == "wait":
+        return "wait 1000", True
+
+    if m := _OPEN_UNQUOTED.match(clean):
+        app = m.group(1).strip().rstrip(".,;")
+        if app:
+            return f"open {quote(app)}", True
+
+    # Auto-close an unterminated trailing quote on string commands (e.g. truncated `done "Could not...`)
+    verb, sep, tail = clean.partition(" ")
+    if sep and verb.lower() in {"done", "say", "type", "note", "open"}:
+        t = tail.strip()
+        if t.startswith('"') and not _has_closing_quote(t):
+            return f"{verb.lower()} {t}\"", True
+
+    return line, False
+
+
+def _has_closing_quote(text: str) -> bool:
+    i = 1
+    while i < len(text):
+        if text[i] == "\\":
+            i += 2
+            continue
+        if text[i] == '"':
+            return i == len(text) - 1 or text[i + 1 :].strip() == ""
+        i += 1
+    return False
+
+
+class RepairingLineParser(LineParser):
+    """LineParser that repairs trivial omissions before strict grammar validation."""
+
+    def _line(self, line: str) -> list[Parsed]:
+        repaired, changed = repair_line(line)
+        return super()._line(repaired if changed else line)
+
+
+# Upgrade Brain's module-level parser cleanly in memory (install dir remains untouched).
+_loop_mod.LineParser = RepairingLineParser
+
+
+class SmartExecutor(Executor):
+    """Executor supporting native Windows `open "<target>"` and multi-monitor follow."""
+
+    def __init__(self, backend, clock, killswitch=None, live: bool = False, switch_display_cb=None) -> None:
+        super().__init__(backend, clock, killswitch, live=live)
+        self._switch_display_cb = switch_display_cb
+
+    async def execute(self, cmd: Command, frame: Frame | None) -> ExecResult:
+        if cmd.verb == "open":
+            app = str(cmd.args.get("text") or "").strip()
+            ok, msg, hwnd = await asyncio.to_thread(open_target_with_hwnd, app)
+            if ok and hwnd and self._switch_display_cb is not None:
+                disp = await asyncio.to_thread(display_for_hwnd, hwnd)
+                if disp is not None and (frame is None or frame.display is None or disp.display_id != frame.display.display_id):
+                    self._switch_display_cb(disp)
+            res = ExecResult(cmd, posted_t=self.clock.now(), injected=self.live and ok)
+            if not ok:
+                res.error = msg
+            return res
+        return await super().execute(cmd, frame)
+
+
+def _frames_similar(jpeg_a: bytes | None, jpeg_b: bytes | None, thresh: float = 0.015) -> bool:
+    if not jpeg_a or not jpeg_b:
+        return False
+    if jpeg_a == jpeg_b:
+        return True
+    try:
+        with Image.open(io.BytesIO(jpeg_a)) as ia, Image.open(io.BytesIO(jpeg_b)) as ib:
+            frac, _ = diff_box(ia.convert("RGB"), ib.convert("RGB"))
+            return frac < thresh
+    except Exception:
+        return False
+
+
+class SmartBrainMixin:
+    """Hardened loop mixin providing command repair, retry on zero cmds, duplicate-click guard, and dynamic budgets."""
+
+    def _init_smart_state(self) -> None:
+        if getattr(self, "_smart_ready", False):
+            return
+        self._smart_ready = True
+        self._last_click_xy: tuple[int, int] | None = None
+        self._last_click_jpeg: bytes | None = None
+        self._dup_click_streak = 0
+        self._last_opened_app: str = ""
+        self._force_stuck_reason = ""
+        self._retried_zero = False
+
+    def _is_duplicate_click(self, cmd: Command, frame: Frame) -> bool:
+        self._init_smart_state()
+        if cmd.verb != "click" or "x" not in cmd.args or "y" not in cmd.args:
+            return False
+        if self._last_click_xy is None or self._last_click_jpeg is None:
+            return False
+        lx, ly = self._last_click_xy
+        x, y = int(cmd.args["x"]), int(cmd.args["y"])
+        if abs(x - lx) > 14 or abs(y - ly) > 14:
+            return False
+        return _frames_similar(self._last_click_jpeg, frame.jpeg)
+
+    async def _dispatch(self, cmd: Command, timing, frame: Frame, assessment=None) -> None:
+        self._init_smart_state()
+        if not self.cfg.dry_run and not self._releasing and self._is_duplicate_click(cmd, frame):
+            x, y = int(cmd.args["x"]), int(cmd.args["y"])
+            self._dup_click_streak += 1
+            self._not_run(cmd)
+            if assessment is not None:
+                assessment.cancel()
+            await self.gate.finalize(cmd, Verdict("deny", "duplicate click on unchanged screen"))
+            timing.dispatched_t = self.clock.now()
+            timing.extra["verdict"] = "deny"
+            timing.extra["repeat_skipped"] = True
+            timing.extra.setdefault("cmd_id", "skipped")
+            self.confirmed.append(f"{cmd.as_written} (skipped: duplicate click; screen unchanged)")
+            self.feedback.append(
+                f"Duplicate click at {x} {y} blocked because the screen did not change after the previous click there. "
+                "Inspect, scroll, use a shortcut/address bar, or target a different element."
+            )
+            self.print(f"  BLOCKED duplicate {cmd.raw} (screen unchanged)")
+            self._log("duplicate_click_blocked", line=cmd.raw, x=x, y=y, streak=self._dup_click_streak)
+            self._finish_timing(timing)
+            if self._dup_click_streak >= 2:
+                self._force_stuck_reason = f"repeated click at ({x}, {y}) produced no screen change"
+            return
+
+        if not self.cfg.dry_run and not self._releasing and cmd.verb == "open":
+            app_low = str(cmd.args.get("text") or "").strip().lower()
+            if app_low and app_low == self._last_opened_app:
+                self._not_run(cmd)
+                if assessment is not None:
+                    assessment.cancel()
+                await self.gate.finalize(cmd, Verdict("deny", "app already focused"))
+                timing.dispatched_t = self.clock.now()
+                timing.extra["verdict"] = "deny"
+                timing.extra["repeat_skipped"] = True
+                self.confirmed.append(f"{cmd.as_written} (skipped: {app_low} already focused)")
+                self.feedback.append(
+                    f'"{cmd.args.get("text")}" is ALREADY focused in front on this display. Do NOT call open again — act inside the current window now (e.g. ctrl+l to type a URL, or click what you need).'
+                )
+                self._finish_timing(timing)
+                return
+
+        await super()._dispatch(cmd, timing, frame, assessment)
+        if timing.extra.get("verdict") == "allow" and not timing.extra.get("error"):
+            if cmd.verb == "open":
+                self._last_opened_app = str(cmd.args.get("text") or "").strip().lower()
+                self._last_click_xy = None
+                self._last_click_jpeg = None
+                self._dup_click_streak = 0
+            elif cmd.verb == "click" and "x" in cmd.args:
+                self._last_click_xy = (int(cmd.args["x"]), int(cmd.args["y"]))
+                self._last_click_jpeg = frame.jpeg
+                self._dup_click_streak = 0
+            elif cmd.verb in {"double", "drag", "type", "press", "scroll"}:
+                self._last_opened_app = ""
+                self._last_click_xy = None
+                self._last_click_jpeg = None
+                self._dup_click_streak = 0
+
+    async def _turn(self, turn: int) -> tuple[int, bool]:
+        self._init_smart_state()
+        n, stopped = await super()._turn(turn)
+        if n == 0 and not stopped and not self.killswitch.stopped and not self._retried_zero:
+            self._retried_zero = True
+            self.feedback.append(
+                "IMMEDIATE RETRY (no turn used): Your last reply produced 0 valid commands (empty or truncated syntax). "
+                "Reply ONLY with valid command lines (`click X Y left`, `type \"...\"`, `press enter`, `open \"...\"`, or `done \"...\"`)."
+            )
+            self.print(f"turn {turn}: 0 valid commands — retrying immediately without counting turn")
+            self._log("empty_retry", turn=turn)
+            n, stopped = await super()._turn(turn)
+        self._retried_zero = False
+        return n, stopped
+
+    async def _verify_or_quote_done(self, task: str, summary: str, cur: Frame | None) -> tuple[bool, str]:
+        """Verify completion visually and quote page details when the task asks a question."""
+        if cur is None or self.cfg.dry_run:
+            return True, summary
+        if not _QUERY_TASK_RE.search(task):
+            return True, summary
+        info = await asyncio.to_thread(extract_screen_answer, task, cur.jpeg, self.confirmed)
+        self._log("answer_check", **info)
+        if info.get("answered") and info.get("quoted_answer"):
+            quoted = info["quoted_answer"]
+            if len(quoted) > len(summary) or quoted.lower() not in summary.lower():
+                return True, quoted if len(summary) < 20 else f"{summary} — {quoted}"
+            return True, summary
+        if info.get("reached"):
+            self.feedback.append(
+                f"Screen verification: you are currently at {info['reached']}. "
+                f"Still missing: {info.get('missing') or 'the requested information visible on screen'}. "
+                "Do not call done until the target info is visible and quoted."
+            )
+            return False, summary
+        return True, summary
+
+    async def _run(self, task: str) -> RunResult:
+        self._init_smart_state()
+        self.task = task
+        start = self.clock.now()
+        if self.tasks.active() is None:
+            self.tasks.add(task, activate=True)
+        first = await self.ring.wait_first(timeout=5.0)
+        if first is None:
+            return RunResult("error", error="no frames captured")
+        if self.transcript:
+            await self.ground_target(self.transcript[-1], first)
+        else:
+            await self.ground_target(task, first)
+
+        # Inject multi-monitor inventory + native `open` guidance so the planner never blindly loops on Start/taskbar
+        win_summary = await asyncio.to_thread(describe_open_windows)
+        self.hints.append(
+            f'{win_summary}\nIMPORTANT: To switch to or open an app, ALWAYS write `open "Chrome"` (etc.) — never press win or click taskbar icons. Screen capture automatically switches to whichever monitor holds the target app.'
+        )
+
+        # Dynamic initial budget via Gemini Decisions API (floor 16)
+        init_budget, complexity = await asyncio.to_thread(estimate_initial_budget, task, first.jpeg)
+        self.cfg.max_turns = max(int(self.cfg.max_turns), init_budget, 16)
+        self._log("budget_init", budget=self.cfg.max_turns, complexity=complexity)
+        self.print(f"budget: {self.cfg.max_turns} turns ({complexity} via gemini-decision-1)")
+
+        result = RunResult("max_turns")
+        turn = 0
+        while True:
+            if turn >= self.cfg.max_turns:
+                cur = self.ring.newest()
+                if cur is not None and not self.cfg.dry_run:
+                    prog = await evaluate_progress(task, self.confirmed, turn, self.cfg.max_turns, cur.jpeg)
+                    self._log("decision", backend="gemini-decision-1", turn=turn, **prog)
+                    if prog["task_complete"] >= 0.75:
+                        ans = await asyncio.to_thread(extract_screen_answer, task, cur.jpeg, self.confirmed)
+                        if ans.get("answered") and ans.get("quoted_answer"):
+                            result.status = "done"
+                            result.summary = ans["quoted_answer"]
+                            break
+                    if (
+                        prog["budget_action"] == "extend"
+                        and prog["making_progress"] >= 0.50
+                        and self.cfg.max_turns < _HARD_MAX_TURNS
+                    ):
+                        self.cfg.max_turns = min(_HARD_MAX_TURNS, self.cfg.max_turns + 6)
+                        self._log("budget_extend", turn=turn, new_budget=self.cfg.max_turns, **prog)
+                        self.print(f"budget extended to {self.cfg.max_turns} turns (gemini-decision-1)")
+                        self.feedback.append(
+                            f"Turn budget dynamically extended to {self.cfg.max_turns} turns because you are making progress. "
+                            "Complete the remaining steps and quote what you see."
+                        )
+                        continue
+                    if prog["budget_action"] == "stuck":
+                        result.status = "stuck"
+                        result.error = "gemini-decision-1 detected lack of forward progress"
+                        break
+                result.status = "max_turns"
+                break
+
+            if self.killswitch.stopped:
+                result.status = "stopped"
+                result.summary = self.killswitch.reason or "stopped"
+                break
+            if self.clock.now() - start > self.cfg.max_seconds:
+                result.status = "timeout"
+                break
+            if self.interrupted.is_set():
+                await self._let_go_before_exit("interrupted")
+                released = self.executor.release_all()
+                if released:
+                    self.print(f"released held input: {' '.join(e.describe() for e in released)}")
+                self.print("interrupted: waiting for the user to be idle for 1.5 s")
+                while self.user_idle and self.user_idle() < 1.5 and not self.killswitch.stopped:
+                    await asyncio.sleep(0.1)
+                self.interrupted.clear()
+                self.feedback.append("Re-check the screen before acting.")
+
+            turn += 1
+            early = None
+            if (
+                self._turn_mutated
+                and not self._refused_turn
+                and self.cfg.early_done_threshold is not None
+                and self.decider is not None
+                and not self.cfg.dry_run
+            ):
+                self._hold = asyncio.Event()
+                early = asyncio.create_task(self._early_done())
+
+            self._turn_mutated = False
+            self._inspected = self._showed = self._refused_turn = False
+            self._turn_verbs = set()
+            self._turn_actions, self._repeat_blocked = [], []
+            self._force_stuck_reason = ""
+            changes0 = getattr(self.ring, "changes", None)
+            turn_task = asyncio.create_task(self._turn(turn))
+
+            if early is not None:
+                try:
+                    p = await early
+                except BaseException:
+                    turn_task.cancel()
+                    await asyncio.gather(turn_task, return_exceptions=True)
+                    raise
+                if p is not None and p >= self.cfg.early_done_threshold:
+                    cur = self.ring.newest()
+                    ok_q, quoted = await self._verify_or_quote_done(task, "", cur)
+                    if ok_q:
+                        turn_task.cancel()
+                        await asyncio.gather(turn_task, return_exceptions=True)
+                        self._hold = None
+                        self._log("early_done", turn=turn, p=p)
+                        result.status, result.verified_p = "done", p
+                        result.summary = quoted or f"verified complete by step_done (p={p:.2f})"
+                        turn -= 1
+                        break
+                self._hold.set()
+                self._hold = None
+
+            try:
+                n, _stopped = await turn_task
+            except Exception as exc:
+                result.status, result.error = "error", f"{type(exc).__name__}: {str(exc)[:300]}"
+                break
+
+            result.commands += n
+            if self.killswitch.stopped:
+                result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                break
+            if self._force_stuck_reason:
+                result.status = "stuck"
+                result.error = self._force_stuck_reason
+                break
+            if self.cfg.guide and self._showed and (self._done_summary is not None or not self._inspected):
+                result.status = "done"
+                result.summary = self._done_summary or " ".join(self.said[-2:]) or "answered"
+                break
+            if self._done_summary is None and self._asked():
+                result.status, result.summary = "asked", self.said[-1]
+                self._log("asked", turn=turn, said=self.said[-1])
+                break
+            if self._done_summary is not None:
+                summary = self._done_summary
+                p = await self._verify_done(summary) if self.cfg.verify_done else None
+                result.verified_p = p
+                if self.cfg.verify_done and not self.cfg.dry_run and p is None:
+                    result.status, result.summary = "unverified", summary
+                    result.error = "model said done but step_done returned no verdict"
+                    break
+                if p is not None and p < self.cfg.done_threshold:
+                    if not self.cfg.dry_run and self._after_repeat(changes0, result):
+                        break
+                    if not self.cfg.dry_run and turn < self.cfg.max_turns:
+                        self.print(f"not done yet: step_done p={p:.2f} < {self.cfg.done_threshold}, continuing")
+                        self.feedback.append(
+                            f"Verifier thinks the task is not done yet (p={p:.2f}). Check the screen and continue."
+                        )
+                        self._done_summary = None
+                        continue
+                    result.status = "unverified"
+                    result.summary = summary
+                    result.error = f"step_done p={p:.2f} < {self.cfg.done_threshold}"
+                    break
+                cur = self.ring.newest()
+                ok_q, enriched = await self._verify_or_quote_done(task, summary, cur)
+                if not ok_q and turn < self.cfg.max_turns:
+                    self._done_summary = None
+                    continue
+                result.status, result.summary = "done", enriched
+                break
+
+            await self._settle()
+            # Follow the foreground window automatically if an action activated an app on another monitor
+            cb = getattr(self, "_switch_display_cb", None)
+            if cb is not None and not self.cfg.dry_run:
+                _, _, fg_disp = await asyncio.to_thread(foreground_display)
+                cur_f = self.ring.newest()
+                cur_id = cur_f.display.display_id if cur_f and cur_f.display else None
+                if fg_disp is not None and cur_id is not None and fg_disp.display_id != cur_id:
+                    cb(fg_disp)
+                    await asyncio.sleep(0.35)
+            if self._after_repeat(changes0, result):
+                break
+
+        # Never finish with an empty summary
+        if result.status != "done" or not (result.summary or "").strip():
+            cur = self.ring.newest()
+            result.summary = await asyncio.to_thread(
+                extract_partial_report, task, self.confirmed, cur.jpeg if cur else None, result.status
+            )
+
+        result.turns = turn
+        for w in self._watchers:
+            w.cancel()
+        await asyncio.gather(*self._watchers, return_exceptions=True)
+        self._watchers = []
+        await self._let_go_before_exit(f"run ended: {result.status}")
+        released = self.executor.release_all()
+        if released:
+            self.print(f"released held input: {' '.join(e.describe() for e in released)}")
+        result.timings = self.timings
+        for t in self.timings:
+            self._log("timing", **t.to_dict())
+        self._log(
+            "run_done",
+            status=result.status,
+            summary=result.summary,
+            turns=turn,
+            commands=result.commands,
+            error=result.error,
+        )
+        return result
+
+
+class SmartBrain(SmartBrainMixin, Brain):
+    """Hardened standalone Brain used by cli_run and GUI Planner."""
+
+
+class SmartSessionBrain(SmartBrainMixin, SessionBrain):
+    """Hardened SessionBrain used by serve_brain / MCP server."""
+
+    async def report(self, timing):
+        if "cmd_id" not in timing.extra:
+            return
+        await super().report(timing)
+
+    async def _turn(self, turn: int) -> tuple[int, bool]:
+        out = await SmartBrainMixin._turn(self, turn)
+        await self.report_updates()
+        return out
+
+    async def run(self, task: str) -> RunResult:
+        out = await SessionBrain.run(self, task)
+        return out

@@ -38,15 +38,15 @@ class AppSettings:
     live_model: str = "gemini-4-live"
     grounder: str = "gemini:gemini-3.5-flash-lite"
     max_turns: int = 20
-    max_tokens: int = 4096
+    max_tokens: int = 2048
     max_seconds: float = 300.0
-    app_response_timeout_s: float = 0.6
+    app_response_timeout_s: float = 0.5
 
     # Capture
     display: int = 1  # 0 = display under cursor, 1..N = monitor index
-    max_edge: int = 1280
+    max_edge: int = 1024
     fps: float = 6.0
-    jpeg_quality: int = 74
+    jpeg_quality: int = 68
     change_threshold: float = 1.5
 
     # Voice & Audio
@@ -61,6 +61,7 @@ class AppSettings:
 
     # Safety & Overlay
     confirm_destructive: bool = False
+    mcp_drive_consent: bool = True
     risk_threshold: float = 0.6
     proactive_ask: bool = True
     app_notes: bool = True

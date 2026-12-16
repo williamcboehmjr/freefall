@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -57,6 +58,7 @@ class FreefallRunner(QObject):
         self._running = False
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
+        self.owned_paths: set[str] = set()
 
     @property
     def is_running(self) -> bool:
@@ -79,19 +81,26 @@ class FreefallRunner(QObject):
         self._thread.start()
 
     def stop(self) -> None:
-        """Kill switch: stop subprocess and abort continuation loop immediately."""
+        """Kill switch: kill subprocess tree and abort continuation loop immediately."""
         self._cancel = True
+        self._running = False
         with self._lock:
             proc = self._proc
         if proc is not None and proc.poll() is None:
             try:
-                proc.terminate()
-                proc.wait(timeout=1.5)
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    timeout=1.5,
+                )
             except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+                pass
+            try:
+                proc.kill()
+            except Exception:
+                pass
         self.log_entry.emit("warn", "Kill switch triggered: stopped Freefall.")
 
     def _run_loop(self, task: str, settings: AppSettings) -> None:
@@ -208,18 +217,28 @@ class FreefallRunner(QObject):
             env["GEMINI_API_KEY"] = api_key
         env["PYTHONUNBUFFERED"] = "1"
 
+        pkg = Path(__file__).resolve().parent.name
         cmd = [
-            str(FREEFALL_PYTHON),
+            sys.executable,
             "-B",
             "-m",
-            "freefall.cli",
-            "run",
+            f"{pkg}.cli_run",
             "--config",
             str(toml_path),
             "--provider",
             settings.provider,
             "--display",
             str(settings.display),
+            "--max-turns",
+            str(settings.max_turns),
+            "--max-tokens",
+            str(settings.max_tokens),
+            "--max-edge",
+            str(settings.max_edge),
+            "--jpeg-quality",
+            str(settings.jpeg_quality),
+            "--app-response-timeout",
+            str(settings.app_response_timeout_s),
             "--runs-dir",
             str(RUNS_DIR),
             "--text",
@@ -268,6 +287,7 @@ class FreefallRunner(QObject):
                 errors="replace",
                 bufsize=1,
                 env=env,
+                cwd=str(Path(__file__).resolve().parent.parent),
                 creationflags=creation_flags,
             )
             with self._lock:
@@ -345,6 +365,7 @@ class FreefallRunner(QObject):
         if target is None:
             return
 
+        self.owned_paths.add(str(target))
         self.log_entry.emit("meta", f"Tailing {target.name}")
         pos = 0
         while True:
@@ -381,6 +402,12 @@ class FreefallRunner(QObject):
             cmd_str = obj.get("command", "")
             if isinstance(tot, (int, float)) and cmd_str:
                 self.log_entry.emit("timing", f"  {cmd_str} [{tot:.0f} ms]")
+        elif typ == "budget_init":
+            self.log_entry.emit("meta", f"Dynamic budget: {obj.get('budget')} turns ({obj.get('complexity')})")
+        elif typ == "budget_extend":
+            self.log_entry.emit("meta", f"Budget extended -> {obj.get('new_budget')} turns")
+        elif typ == "duplicate_click_blocked":
+            self.log_entry.emit("warn", f"Blocked duplicate click ({obj.get('x')},{obj.get('y')}) on unchanged frame")
         elif typ == "run_done":
             status = obj.get("status", "")
             turns = obj.get("turns", 0)

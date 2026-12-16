@@ -16,10 +16,16 @@ A minimal, dark-glass **PySide6** desktop shell around **Freefall** (`freefall.l
   - **`ask` & `watch` tools**: Renders interactive on-screen **`FREEFALL ASKS`** prompt cards next to highlighted targets before external/irreversible actions, and pauses/resumes on screen diffs for turn-based workflows.
 - **Per-Monitor Screen Canvas (`freefall_shell/overlay.py`)**:
   - Click-through `QPainter` overlays spanning all monitors supporting freehand Bezier strokes (`stroke`/`pen`/`marker`), circles, arrows, boxes, step badges, labels, target click rings, cursor trails, and a toggleable user **`Pen`** mode.
-- **Multi-Step Verification & Planner Fallback (`freefall_shell/runner.py`, `verifier.py`)**:
-  - Tails `runs/*.jsonl` live into the collapsible **FreefallPanel** and verifies multi-step tasks against a checklist from a fresh screenshot before declaring done.
-- **System Tray, Settings & Safety (`freefall_shell/ui.py`, `hotkeys.py`, `settings.py`)**:
-  - Global `Ctrl+Alt+Space` toggle or push-to-talk (`RegisterHotKey` with `WH_KEYBOARD_LL` fallback), **`Esc` twice** global kill switch, floating dark-glass status pill, modular collapsible panel, system tray menu, and 5-tab Settings (`General`, `Models`, `Capture`, `Voice & Audio`, `Safety & Overlay`).
+- **Hardened Control Loop, Repair & Dynamic Budgets (`freefall_shell/smart_brain.py`, `decisions.py`, `cli_run.py`)**:
+  - `RepairingLineParser` and `SmartBrainMixin` repair truncated/malformed commands (`click X Y` → `click X Y left`, `wait` → `wait 1000`, dangling quotes), retry empty turns once instead of wasting a full turn cycle, block identical-frame duplicate clicks (`<= 14 px`), and default across all entry points to fast `gemini:gemini-4-hydrogen` (`1024px`, `jpeg_quality=68`, `max_tokens=2048`).
+  - `GeminiDecider` integrates the Google **Gemini Decisions API (`gemini-decision-1`)** to dynamically size initial turn budgets (`16–36`) and evaluate mid-run progress / stuck states, while `verifier.py` guarantees a screenshot-grounded answer or explicit partial progress summary (never an empty result).
+- **Multi-Monitor Auto-Follow (`freefall_shell/win_open.py`, `smart_brain.py`, `brain_client.py`)**:
+  - Enumerates all active displays with `describe_open_windows()` / `open_target_with_hwnd()` (filtering Chrome/Edge PWAs from browser matching), tells the planner which monitor holds each window, and automatically switches live capture frames to follow target windows across displays.
+- **Universal Live Visibility & MCP Drive Consent (`freefall_shell/run_watcher.py`, `serve_brain.py`, `brain_client.py`)**:
+  - `RunsWatcher` tails `runs/*.jsonl` and refreshes the live screen preview regardless of entry point (GUI Runner, `cli_run`, or MCP `freefall_run_task`).
+  - `serve_brain.py` + `BrainClientBridge` attach the Shell over WebSocket (`ws://127.0.0.1:8765`) with configurable MCP drive consent, enabling external MCP clients to run `drive` / `background` tasks under user supervision.
+- **System Tray, Settings & Instant Stop (`freefall_shell/ui.py`, `hotkeys.py`, `settings.py`)**:
+  - Global `Ctrl+Alt+Space` toggle or push-to-talk (`RegisterHotKey` with `WH_KEYBOARD_LL` fallback), single-`Esc` / **`Esc` twice** instant kill switch (`taskkill /F /T` + external CLI process cleanup + Brain `stop`), fast tray `Quit Freefall`, floating dark-glass status pill, modular collapsible panel, and 5-tab Settings (`General`, `Models`, `Capture`, `Voice & Audio`, `Safety & Overlay`).
 
 ## Setup & Run (Windows)
 
@@ -43,15 +49,21 @@ clients/windows-shell/
 ├── .gitignore
 └── freefall_shell/
     ├── __init__.py
-    ├── app.py          # Qt app shell, tray wiring, instant dispatch & telemetry
-    ├── hotkeys.py      # Global Ctrl+Alt+Space hotkey + Esc x2 kill switch
+    ├── app.py          # Qt app shell, tray wiring, instant dispatch, stop & quit
+    ├── brain_client.py # WebSocket bridge to Brain server with MCP drive consent
+    ├── cli_run.py      # Hardened CLI runner with SmartBrain & dynamic display follow
+    ├── decisions.py    # Gemini Decisions API (gemini-decision-1) budget & checks
+    ├── hotkeys.py      # Global Ctrl+Alt+Space hotkey + Esc kill switch
     ├── live_engine.py  # FreefallLiveAgent, FastResolver, ask/watch, audio I/O
     ├── overlay.py      # Per-monitor click-through QPainter ink & target rings
-    ├── runner.py       # freefall.cli subprocess runner + JSONL tailer
+    ├── run_watcher.py  # Universal runs/*.jsonl tailer & live screen previewer
+    ├── runner.py       # Hardened subprocess runner, tree-kill & verification loop
+    ├── serve_brain.py  # SmartSession Brain server entrypoint for MCP & WS clients
     ├── settings.py     # Persistent AppSettings, freefall.toml & audio devices
+    ├── smart_brain.py  # RepairingLineParser, duplicate guards & SmartBrain/Session
     ├── ui.py           # StatusPill, FreefallPanel, ActionPromptCard, SettingsDialog
     ├── uia.py          # Windows UI Automation (UIAutomationCore.dll) STA provider
-    ├── verifier.py     # Checklist decomposition & screenshot completion verifier
+    ├── verifier.py     # Checklist decomposition, screen Q&A & partial progress reports
     ├── voice.py        # Gemini Live talkback helper for planner runs
-    └── win_open.py     # Native Windows window focuser & app/folder launcher
+    └── win_open.py     # Multi-monitor window focuser, PWA filter & app launcher
 ```

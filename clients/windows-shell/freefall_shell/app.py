@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import socket
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -14,9 +15,11 @@ from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
+from .brain_client import BrainClientBridge
 from .hotkeys import HotkeyManager
 from .live_engine import LiveSessionEngine
 from .overlay import ScreenOverlayManager
+from .run_watcher import RunsWatcher
 from .runner import FreefallRunner
 from .settings import RUNS_DIR, get_gemini_api_key, load_settings, save_settings, sync_start_on_login
 from .ui import (
@@ -99,9 +102,17 @@ class FreefallShell(QObject):
         self.runner = FreefallRunner()
         self.hotkeys = HotkeyManager(self.settings.hotkey)
         self.tray = TrayController(self)
+        self.runs_watcher = RunsWatcher(
+            RUNS_DIR,
+            ignore_paths_fn=lambda: set(self.runner.owned_paths),
+            display_fn=lambda: int(self.settings.display),
+            is_busy_fn=lambda: self.live.is_live or self.runner.is_running,
+        )
+        self.brain_bridge = BrainClientBridge(self.settings)
 
         self._task_queue: list[str] = []
         self._killed = False
+        self._pending_confirm_id: str | None = None
         self._settings_dlg: SettingsDialog | None = None
         self._status_snapshot = {
             "state": "idle",
@@ -135,6 +146,8 @@ class FreefallShell(QObject):
         self._wire_signals()
 
         self.hotkeys.start()
+        self.runs_watcher.start()
+        self.brain_bridge.start()
         if not minimized:
             self.pill.fade_show()
             self.panel.fade_show()
@@ -187,6 +200,8 @@ class FreefallShell(QObject):
         self.pill.set_hotkey_hint(s.hotkey)
         self.panel.set_model(s.provider)
         self.hotkeys.set_hotkey(s.hotkey)
+        self.tray.act_mcp_drive.setChecked(bool(s.mcp_drive_consent))
+        self.brain_bridge.update_settings(s)
 
     def _wire_signals(self) -> None:
         self.hotkeys.hotkey_pressed.connect(self._on_hotkey_pressed)
@@ -216,6 +231,7 @@ class FreefallShell(QObject):
         self.tray.act_toggle_log.triggered.connect(self._toggle_live_log_section)
         self.tray.act_pen.triggered.connect(lambda: self._on_pen_toggled(not self.overlay.user_draw_mode))
         self.tray.act_clear_ink.triggered.connect(self.overlay.clear_drawings)
+        self.tray.act_mcp_drive.triggered.connect(self._toggle_mcp_consent)
         self.tray.act_settings.triggered.connect(self._open_settings)
         self.tray.act_open_runs.triggered.connect(self._open_runs_folder)
         self.tray.act_stop.triggered.connect(self._on_kill_switch)
@@ -249,6 +265,21 @@ class FreefallShell(QObject):
         self.runner.log_entry.connect(self.panel.append_log)
         self.runner.screenshot_updated.connect(self.panel.set_screenshot)
         self.runner.finished.connect(self._on_task_finished)
+
+        # External run watcher (CLI, run-live.ps1, scheduled tasks)
+        self.runs_watcher.log_entry.connect(self.panel.append_log)
+        self.runs_watcher.transcript_updated.connect(self.panel.set_transcript)
+        self.runs_watcher.state_changed.connect(self._set_state)
+        self.runs_watcher.screenshot_updated.connect(self.panel.set_screenshot)
+
+        # Consented MCP Brain WebSocket bridge
+        self.brain_bridge.log_entry.connect(self.panel.append_log)
+        self.brain_bridge.state_changed.connect(self._set_state)
+        self.brain_bridge.transcript_updated.connect(self.panel.set_transcript)
+        self.brain_bridge.command_executed.connect(self._on_command_executed)
+        self.brain_bridge.draw_command.connect(self._on_draw_command)
+        self.brain_bridge.screenshot_updated.connect(self.panel.set_screenshot)
+        self.brain_bridge.confirm_requested.connect(self._on_mcp_confirm)
 
     def _set_state(self, state: str) -> None:
         self._status_snapshot["state"] = state
@@ -319,12 +350,30 @@ class FreefallShell(QObject):
         self.panel.set_token_usage(usage)
 
     def _on_ask_prompt(self, info: dict) -> None:
+        self._pending_confirm_id = None
         q = str(info.get("question") or "").strip()
         opts = info.get("options") or ["Yes", "No"]
         self._status_snapshot["last_ask"] = q
         self.prompt_card.show_prompt(q, opts, info.get("x"), info.get("y"))
 
+    def _on_mcp_confirm(self, confirm_id: str, summary: str) -> None:
+        self._pending_confirm_id = confirm_id
+        self.prompt_card.show_prompt(f"Approve MCP action?\n{summary}", ["Approve", "Deny"])
+
+    def _toggle_mcp_consent(self, checked: bool) -> None:
+        self.settings.mcp_drive_consent = bool(checked)
+        save_settings(self.settings)
+        self.brain_bridge.update_settings(self.settings)
+        self.panel.append_log("meta", f"MCP Drive consent: {'ON' if checked else 'OFF (dry-run only)'}")
+
     def _on_prompt_answered(self, answer: str) -> None:
+        if self._pending_confirm_id is not None:
+            cid = self._pending_confirm_id
+            self._pending_confirm_id = None
+            approved = answer.strip().lower() in {"approve", "yes", "ok", "allow"}
+            self.brain_bridge.reply_confirm(cid, approved)
+            self.panel.append_log("meta", f"MCP action {'approved' if approved else 'denied'} by user")
+            return
         self.panel.append_log("task", f'Answered: "{answer}"')
         self.overlay.add_drawing({"verb": "erase", "id": "ask_target"})
         if self.live.is_live:
@@ -424,12 +473,36 @@ class FreefallShell(QObject):
             self.panel.append_log("meta", f'Starting queued task: "{next_task}"')
             self._start_runner_task(next_task)
 
+    @staticmethod
+    def _kill_external_cli_runs() -> None:
+        """Terminate any external gui.cli_run / freefall.cli run subprocesses immediately (leaves Brain/MCP alive)."""
+        try:
+            subprocess.Popen(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    (
+                        "Get-CimInstance Win32_Process -Filter \"Name='python.exe' OR Name='pythonw.exe'\" "
+                        "| Where-Object { $_.CommandLine -match 'cli_run|freefall\\.cli\\s+run' } "
+                        "| ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+                    ),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception:
+            pass
+
     def _on_kill_switch(self) -> None:
         self._killed = True
         self._task_queue.clear()
         self.live.kill()
         self.voice.interrupt_speech()
         self.runner.stop()
+        self.brain_bridge.send_stop()
+        self._kill_external_cli_runs()
         self.prompt_card.hide()
         self.caption.hide()
         self.overlay.set_user_draw_mode(False)
@@ -545,16 +618,26 @@ class FreefallShell(QObject):
             self.quit()
 
     def quit(self) -> None:
-        self.hotkeys.stop()
-        self.live.close()
-        self.voice.interrupt_speech()
-        self.runner.stop()
+        # Ensure Tray Quit exits immediately and cancels any running GUI, MCP, or external CLI task
+        self._killed = True
+        self._task_queue.clear()
+        self.pill.hide()
+        self.panel.hide()
         self.prompt_card.hide()
         self.caption.hide()
+        self.tray.tray.hide()
+        self.runner.stop()
+        self.brain_bridge.send_stop()
+        self._kill_external_cli_runs()
+        self.hotkeys.stop()
+        self.runs_watcher.stop()
+        self.brain_bridge.stop()
+        self.live.close()
+        self.voice.interrupt_speech()
         self.overlay.close_all()
         if self._bridge is not None:
             self._bridge.close()
-        self.tray.tray.hide()
+        threading.Timer(1.0, lambda: os._exit(0)).start()
         self.app.quit()
 
 
