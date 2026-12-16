@@ -18,6 +18,13 @@ from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 from .brain_client import BrainClientBridge
 from .hotkeys import HotkeyManager
 from .live_engine import LiveSessionEngine
+from .memory import (
+    AGENT_DIR,
+    compact_memory,
+    ensure_agent_harness,
+    get_memory_stats,
+    remember_fact,
+)
 from .overlay import ScreenOverlayManager
 from .run_watcher import RunsWatcher
 from .runner import FreefallRunner
@@ -86,12 +93,15 @@ class ControlBridge(QObject):
 
 
 class FreefallShell(QObject):
+    _memory_compacted = Signal(dict)
+
     def __init__(self, app: QApplication, control_port: int | None = None, minimized: bool = False) -> None:
         super().__init__()
         self.app = app
         self.settings = load_settings()
         save_settings(self.settings)
         get_gemini_api_key()
+        ensure_agent_harness(refresh_env=True)
 
         self.pill = StatusPill()
         self.panel = FreefallPanel()
@@ -147,6 +157,13 @@ class FreefallShell(QObject):
         self.panel.apply_section_prefs(self.settings)
         self._position_windows()
         self._wire_signals()
+
+        mem_st = get_memory_stats()
+        total_tok = mem_st["soul"]["tokens_est"] + mem_st["environment"]["tokens_est"] + mem_st["memory"]["tokens_est"]
+        self.panel.append_log(
+            "meta",
+            f"Agent memory ready (~{total_tok} tok across soul/env/memory, {mem_st['active_episodes']} episodes) · {mem_st['monitors_summary']}",
+        )
 
         self.hotkeys.start()
         self.runs_watcher.start()
@@ -240,8 +257,11 @@ class FreefallShell(QObject):
         self.tray.act_mcp_drive.triggered.connect(self._toggle_mcp_consent)
         self.tray.act_settings.triggered.connect(self._open_settings)
         self.tray.act_open_runs.triggered.connect(self._open_runs_folder)
+        self.tray.act_open_memory.triggered.connect(self._open_memory_folder)
+        self.tray.act_compact_memory.triggered.connect(self._compact_memory_bg)
         self.tray.act_stop.triggered.connect(self._on_kill_switch)
         self.tray.act_quit.triggered.connect(self.quit)
+        self._memory_compacted.connect(self._on_memory_compacted)
 
         # Always-on Freefall Live engine
         self.live.live_state_changed.connect(self._on_live_state)
@@ -651,6 +671,31 @@ class FreefallShell(QObject):
         except Exception:
             pass
 
+    def _open_memory_folder(self) -> None:
+        ensure_agent_harness(refresh_env=False)
+        try:
+            os.startfile(str(AGENT_DIR))
+        except Exception:
+            pass
+
+    def _compact_memory_bg(self) -> None:
+        self.panel.append_log("meta", "Compacting agent memory...")
+        threading.Thread(
+            target=lambda: self._memory_compacted.emit(compact_memory(force=True)),
+            name="FreefallCompactMemory",
+            daemon=True,
+        ).start()
+
+    def _on_memory_compacted(self, res: dict) -> None:
+        msg = (
+            f"Memory compacted ({res.get('method', 'ok')}): "
+            f"{res.get('before_chars', 0)} -> {res.get('after_chars', 0)} chars, "
+            f"archived {res.get('episodes_archived', 0)} episode(s)."
+        )
+        self.panel.append_log("done" if res.get("ok") else "warn", msg)
+        if getattr(self.settings, "screen_callouts_enabled", True):
+            self._show_screen_callout(msg, kind="speech", sticky=False)
+
     def _open_settings(self) -> None:
         if self._settings_dlg is not None and self._settings_dlg.isVisible():
             self._settings_dlg.raise_()
@@ -724,6 +769,14 @@ class FreefallShell(QObject):
             )
         elif cmd == "dismiss_callout":
             self.callout.dismiss_callout()
+        elif cmd == "compact_memory":
+            self._compact_memory_bg()
+        elif cmd == "remember":
+            msg = remember_fact(str(obj.get("fact", "")), str(obj.get("category", "Preferences")))
+            self.panel.append_log("done", msg)
+        elif cmd == "memory_stats":
+            st = get_memory_stats()
+            self.panel.append_log("meta", f"Memory: {st['active_episodes']} active, {st['monitors_summary']}")
         elif cmd == "quit":
             self.quit()
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -15,6 +16,10 @@ from typing import Any
 import win32con
 import win32gui
 import win32process
+try:
+    import win32api
+except Exception:  # pragma: no cover
+    win32api = None  # type: ignore[assignment]
 
 from freefall.capture.displays import display_at, list_displays
 from freefall.types import DisplayGeometry
@@ -265,6 +270,172 @@ def choose_callout_anchor(
     return _clamp_x(px), _clamp_y(py), pointer_xy
 
 
+def _win32_monitor_devices() -> dict[tuple[int, int, int, int], dict[str, str]]:
+    """Map monitor rect -> {device_name, monitor_name} via Win32 EnumDisplayMonitors/Devices."""
+    out: dict[tuple[int, int, int, int], dict[str, str]] = {}
+    if win32api is None:
+        return out
+    try:
+        for hmon, _hdc, _rect in win32api.EnumDisplayMonitors(None, None):
+            info = win32api.GetMonitorInfo(hmon)
+            mon = tuple(int(v) for v in info.get("Monitor", (0, 0, 0, 0)))
+            dev = str(info.get("Device") or "").strip()
+            mon_name = ""
+            if dev:
+                try:
+                    d0 = win32api.EnumDisplayDevices(dev, 0)
+                    mon_name = str(getattr(d0, "DeviceString", "") or "").strip()
+                except Exception:
+                    mon_name = ""
+            out[mon] = {"device_name": dev, "monitor_name": mon_name}
+    except Exception:
+        pass
+    return out
+
+
+def get_monitor_layout() -> list[dict[str, Any]]:
+    """Return all monitors ordered spatially (left->right or top->bottom) with real-world labels."""
+    displays = list_displays()
+    if not displays:
+        return []
+    devs = _win32_monitor_devices()
+
+    xs = [float(d.x) for d in displays]
+    ys = [float(d.y) for d in displays]
+    x_span = max(xs) - min(xs)
+    y_span = max(ys) - min(ys)
+    vertical = y_span > x_span
+
+    if vertical:
+        ordered = sorted(
+            enumerate(displays, 1),
+            key=lambda pair: (float(pair[1].y), float(pair[1].x), pair[0]),
+        )
+    else:
+        ordered = sorted(
+            enumerate(displays, 1),
+            key=lambda pair: (float(pair[1].x), float(pair[1].y), pair[0]),
+        )
+
+    n = len(ordered)
+    if n == 1:
+        positions = ["main"]
+    elif vertical:
+        if n == 2:
+            positions = ["top", "bottom"]
+        elif n == 3:
+            positions = ["top", "middle", "bottom"]
+        else:
+            positions = ["top"] + [f"middle-{i}" for i in range(2, n)] + ["bottom"]
+    else:
+        if n == 2:
+            positions = ["left", "right"]
+        elif n == 3:
+            positions = ["left", "middle", "right"]
+        else:
+            positions = ["left"] + [f"middle-{i}" for i in range(2, n)] + ["right"]
+
+    layout: list[dict[str, Any]] = []
+    for pos, (freefall_idx, d) in zip(positions, ordered):
+        x0, y0 = int(round(d.x)), int(round(d.y))
+        w0, h0 = int(round(d.width_pt)), int(round(d.height_pt))
+        dev_info = devs.get((x0, y0, x0 + w0, y0 + h0), {})
+        if not dev_info and devs:
+            # Match closest origin if DPI rounding differs slightly
+            for (ml, mt, _mr, _mb), dv in devs.items():
+                if abs(ml - x0) <= 8 and abs(mt - y0) <= 8:
+                    dev_info = dv
+                    break
+        aliases: set[str] = {
+            pos,
+            f"{pos} screen",
+            f"{pos} monitor",
+            f"{pos} display",
+            f"display {freefall_idx}",
+            f"monitor {freefall_idx}",
+            f"screen {freefall_idx}",
+        }
+        if pos == "middle":
+            aliases.update({"center", "centre", "center screen", "centre screen", "center monitor", "center display"})
+        if d.is_main:
+            aliases.update({"main", "primary", "main screen", "primary screen", "main monitor", "primary monitor"})
+
+        main_tag = "Main, " if d.is_main else ""
+        title_pos = f"{pos.replace('-', ' ').title()} screen" if pos != "main" else "Main screen"
+        label = f"{title_pos} ({main_tag}Display {freefall_idx}, {w0}x{h0})"
+        layout.append(
+            {
+                "index": freefall_idx,
+                "display_id": int(d.display_id),
+                "display": d,
+                "position": pos,
+                "x": x0,
+                "y": y0,
+                "width_pt": w0,
+                "height_pt": h0,
+                "scale": float(d.scale),
+                "is_main": bool(d.is_main),
+                "device_name": dev_info.get("device_name", ""),
+                "monitor_name": dev_info.get("monitor_name", ""),
+                "label": label,
+                "aliases": aliases,
+            }
+        )
+    return layout
+
+
+_NUM_SCREEN_RE = re.compile(r"\b(?:display|monitor|screen)\s*#?\s*(\d+)\b", re.IGNORECASE)
+_POS_SCREEN_RE = re.compile(
+    r"\b(leftmost|left|middle|center|centre|rightmost|right|main|primary|top|upper|bottom|lower)\s+"
+    r"(?:screen|monitor|display)\b",
+    re.IGNORECASE,
+)
+
+
+def resolve_display_by_name(text: str) -> tuple[DisplayGeometry, dict[str, Any]] | None:
+    """Resolve natural-language screen references ('left screen', 'middle', 'display 3') to DisplayGeometry."""
+    clean = (text or "").strip().lower()
+    if not clean:
+        return None
+    layout = get_monitor_layout()
+    if not layout:
+        return None
+
+    # 1. Explicit numbered reference: "display 2", "monitor 3", "screen 1"
+    if m_num := _NUM_SCREEN_RE.search(clean):
+        idx = int(m_num.group(1))
+        for item in layout:
+            if item["index"] == idx:
+                return item["display"], item
+
+    # 2. Explicit spatial phrase: "left screen", "middle monitor", "right display", "main screen"
+    if m_pos := _POS_SCREEN_RE.search(clean):
+        tok = m_pos.group(1).lower()
+        norm = {
+            "leftmost": "left",
+            "rightmost": "right",
+            "center": "middle",
+            "centre": "middle",
+            "upper": "top",
+            "lower": "bottom",
+        }.get(tok, tok)
+        for item in layout:
+            if item["position"] == norm or norm in item["aliases"]:
+                return item["display"], item
+            if norm in ("main", "primary") and item["is_main"]:
+                return item["display"], item
+
+    # 3. Bare single-word spatial command: "left", "middle", "center", "right", "main"
+    bare = re.fullmatch(r"\s*(left|middle|center|centre|right|main|primary|top|bottom|1|2|3)\s*", clean)
+    if bare:
+        tok = {"center": "middle", "centre": "middle", "primary": "main"}.get(bare.group(1), bare.group(1))
+        for item in layout:
+            if item["position"] == tok or str(item["index"]) == tok or (tok == "main" and item["is_main"]):
+                return item["display"], item
+
+    return None
+
+
 def foreground_display() -> tuple[int, str, DisplayGeometry | None]:
     """Return (hwnd, title, DisplayGeometry) of the active non-Freefall foreground window."""
     try:
@@ -281,10 +452,16 @@ def foreground_display() -> tuple[int, str, DisplayGeometry | None]:
 
 
 def describe_open_windows(max_chars: int = 800) -> str:
-    """Summarize visible windows across all monitors so the planner knows where apps live."""
+    """Summarize visible windows across all monitors using real-world spatial monitor names."""
     own_pid = os.getpid()
-    displays = list_displays()
-    id_to_idx = {d.display_id: i for i, d in enumerate(displays, 1)}
+    layout = get_monitor_layout()
+    id_to_tag = {
+        int(m["display_id"]): (
+            f"{m['position'].title()} screen (Display {m['index']}"
+            + (", main)" if m["is_main"] else ")")
+        )
+        for m in layout
+    }
     rows: list[str] = []
 
     def _enum(hwnd: int, _extra: Any) -> bool:
@@ -309,7 +486,7 @@ def describe_open_windows(max_chars: int = 800) -> str:
         if (r - l) < 120 or (b - t) < 80:
             return True
         d = display_for_hwnd(hwnd)
-        tag = f"Display {id_to_idx.get(d.display_id, d.display_id)}" if d else "Screen"
+        tag = id_to_tag.get(d.display_id, f"Display {d.display_id}") if d else "Screen"
         rows.append(f"{tag}: {title[:55]}")
         return True
 

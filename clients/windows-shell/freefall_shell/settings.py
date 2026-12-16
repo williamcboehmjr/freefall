@@ -65,6 +65,7 @@ class AppSettings:
     risk_threshold: float = 0.6
     proactive_ask: bool = True
     app_notes: bool = True
+    memory_enabled: bool = True
     overlay_enabled: bool = True
     screen_callouts_enabled: bool = True
     show_click_trail: bool = True

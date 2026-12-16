@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import os
 import re
 
 from PySide6.QtCore import (
@@ -48,6 +49,7 @@ from PySide6.QtWidgets import (
 
 from freefall.capture.displays import list_displays
 
+from .memory import AGENT_DIR, compact_memory, get_memory_stats, refresh_environment
 from .settings import AppSettings, list_audio_devices
 from .win_open import choose_callout_anchor, foreground_window_rect
 
@@ -1612,7 +1614,7 @@ class SettingsDialog(QDialog):
 
         self._nav = QListWidget()
         self._nav.setFixedWidth(154)
-        for name in ("General", "Models", "Capture", "Voice & Audio", "Safety & Overlay"):
+        for name in ("General", "Models", "Capture", "Voice & Audio", "Safety & Overlay", "Agent Memory"):
             self._nav.addItem(QListWidgetItem(name))
 
         self._stack = QStackedWidget()
@@ -1914,6 +1916,85 @@ class SettingsDialog(QDialog):
         f_saf.addRow("Accent color", self._accent_box)
         self._stack.addWidget(p_saf)
 
+        # 6. Agent Memory
+        p_mem, _f_mem, v_mem = self._page_shell(
+            "Agent Memory",
+            "Manage Freefall's soul.md, spatial monitor map (environment.md), memory.md, and auto-compaction.",
+        )
+        self._memory_enabled = QCheckBox("Enable persistent agent memory (soul.md, environment.md, experience)")
+        self._memory_enabled.setChecked(bool(getattr(s, "memory_enabled", True)))
+        v_mem.insertWidget(2, self._memory_enabled)
+
+        self._mem_stats_lbl = QLabel("")
+        self._mem_stats_lbl.setWordWrap(True)
+        self._mem_stats_lbl.setStyleSheet(
+            "background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.08); "
+            "border-radius: 10px; padding: 10px 12px; font-size: 11px; color: #C5CCDF;"
+        )
+        v_mem.insertWidget(3, self._mem_stats_lbl)
+
+        mem_btns = QHBoxLayout()
+        mem_btns.setSpacing(8)
+        btn_style = (
+            "QPushButton { background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.12); "
+            "border-radius: 8px; padding: 7px 11px; font-size: 11px; color: #E2E5EF; }"
+            "QPushButton:hover { background: rgba(255,255,255,0.13); }"
+        )
+        b_ref = QPushButton("Refresh Screen Layout")
+        b_cmp = QPushButton("Compact Memory Now")
+        b_opn = QPushButton("Open Memory Folder")
+        for b in (b_ref, b_cmp, b_opn):
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setStyleSheet(btn_style)
+            mem_btns.addWidget(b)
+        mem_btns.addStretch(1)
+        v_mem.insertLayout(4, mem_btns)
+
+        self._mem_action_lbl = QLabel("")
+        self._mem_action_lbl.setWordWrap(True)
+        self._mem_action_lbl.setStyleSheet("font-size: 11px; color: #8A93AA; background: transparent;")
+        v_mem.insertWidget(5, self._mem_action_lbl)
+
+        def _refresh_mem_ui() -> None:
+            st = get_memory_stats()
+            soul = st["soul"]
+            env = st["environment"]
+            mem = st["memory"]
+            self._mem_stats_lbl.setText(
+                f"Folder: {st['agent_dir']}\n"
+                f"soul.md: ~{soul['tokens_est']} tok ({soul['chars']} chars)  |  "
+                f"environment.md: ~{env['tokens_est']} tok ({env['chars']} chars)\n"
+                f"memory.md: ~{mem['tokens_est']} tok ({mem['chars']} / {st['max_memory_chars']} chars)\n"
+                f"Episodes: {st['active_episodes']} active, {st['archived_episodes']} archived\n"
+                f"Monitors: {st['monitors_summary']}"
+            )
+
+        def _on_refresh_env() -> None:
+            refresh_environment()
+            _refresh_mem_ui()
+            self._mem_action_lbl.setText("Refreshed spatial monitor layout into environment.md.")
+
+        def _on_compact_now() -> None:
+            res = compact_memory(force=True)
+            _refresh_mem_ui()
+            self._mem_action_lbl.setText(
+                f"Compacted ({res.get('method', 'ok')}): {res.get('before_chars')} -> {res.get('after_chars')} chars, "
+                f"archived {res.get('episodes_archived', 0)} episode(s)."
+            )
+
+        def _on_open_mem_dir() -> None:
+            AGENT_DIR.mkdir(parents=True, exist_ok=True)
+            try:
+                os.startfile(str(AGENT_DIR))
+            except Exception:
+                pass
+
+        b_ref.clicked.connect(_on_refresh_env)
+        b_cmp.clicked.connect(_on_compact_now)
+        b_opn.clicked.connect(_on_open_mem_dir)
+        _refresh_mem_ui()
+        self._stack.addWidget(p_mem)
+
     def _reset_defaults(self) -> None:
         d = AppSettings()
         self._default_mode.setCurrentIndex(max(0, self._default_mode.findData(d.default_mode)))
@@ -1949,6 +2030,7 @@ class SettingsDialog(QDialog):
         self._mcp_drive.setChecked(d.mcp_drive_consent)
         self._proactive_ask.setChecked(d.proactive_ask)
         self._app_notes.setChecked(d.app_notes)
+        self._memory_enabled.setChecked(d.memory_enabled)
         self._overlay.setChecked(d.overlay_enabled)
         self._screen_callouts.setChecked(d.screen_callouts_enabled)
         self._click_trail.setChecked(d.show_click_trail)
@@ -1993,6 +2075,7 @@ class SettingsDialog(QDialog):
             risk_threshold=float(self._risk_thr.value()),
             proactive_ask=self._proactive_ask.isChecked(),
             app_notes=self._app_notes.isChecked(),
+            memory_enabled=self._memory_enabled.isChecked(),
             overlay_enabled=self._overlay.isChecked(),
             screen_callouts_enabled=self._screen_callouts.isChecked(),
             show_click_trail=self._click_trail.isChecked(),
@@ -2026,6 +2109,8 @@ class TrayController:
         self.act_mcp_drive.setCheckable(True)
         self.act_settings = QAction("Settings…", menu)
         self.act_open_runs = QAction("Open Runs Folder", menu)
+        self.act_open_memory = QAction("Open Agent Memory Folder", menu)
+        self.act_compact_memory = QAction("Compact Agent Memory", menu)
         self.act_stop = QAction("Stop Everything (Esc×2)", menu)
         self.act_quit = QAction("Quit Freefall", menu)
 
@@ -2039,6 +2124,8 @@ class TrayController:
         menu.addAction(self.act_mcp_drive)
         menu.addAction(self.act_settings)
         menu.addAction(self.act_open_runs)
+        menu.addAction(self.act_open_memory)
+        menu.addAction(self.act_compact_memory)
         menu.addSeparator()
         menu.addAction(self.act_stop)
         menu.addAction(self.act_quit)

@@ -47,9 +47,10 @@ from freefall.safety.killswitch import KillSwitch
 from freefall.tasks import TaskStore
 from freefall.types import Frame, ToolSpec
 
+from .memory import build_agent_context, record_experience_async, remember_fact
 from .settings import RUNS_DIR, AppSettings, get_gemini_api_key, resolve_audio_device
 from .uia import WindowsUIAProvider
-from .win_open import open_target
+from .win_open import open_target, resolve_display_by_name
 
 LIVE_AUDIO_RATE = 24_000
 
@@ -186,6 +187,9 @@ Freefall Visual Canvas & Turn-Taking Rules:
   - NEVER take two turns in a row while waiting for the user. When `watch` returns `changed=true`, inspect the updated screen frame and take your next turn.
 - Fast OS Open:
   - To open or switch to any Windows app or folder (Chrome, Notepad, VS Code, Settings, Downloads, etc.), call `act(lines=['open "Chrome"'])` directly — never click the Start menu.
+- Spatial Screens & Durable Memory:
+  - When the user refers to a physical screen ("left screen", "middle screen", "center screen", "right screen", "main screen", or "display 2"), call `switch_screen(screen="...")` right away instead of opening Windows Display Settings.
+  - When the user tells you a preference, workspace habit, or durable workflow ("remember that..."), call `remember(fact="...", category="...")` so it persists across future sessions.
 """
 )
 
@@ -307,6 +311,36 @@ FREEFALL_LIVE_TOOLS = list(TOOLS) + [
             "required": [],
         },
     ),
+    ToolSpec(
+        "switch_screen",
+        "Switch live screen capture to the user's requested physical monitor (e.g. 'left', 'middle', 'center', 'right', 'main', or '1'/'2'/'3') without opening Display Settings.",
+        {
+            "type": "object",
+            "properties": {
+                "screen": {
+                    "type": "string",
+                    "description": "Physical screen name or number: left, middle, center, right, main, or 1/2/3",
+                },
+            },
+            "required": ["screen"],
+        },
+    ),
+    ToolSpec(
+        "remember",
+        "Save a concise, durable user preference, proven workflow, pitfall to avoid, or workspace fact into persistent agent memory (~/.freefall/agent/memory.md).",
+        {
+            "type": "object",
+            "properties": {
+                "fact": {"type": "string", "description": "Concise one-line fact or lesson to remember (no secrets or card numbers)"},
+                "category": {
+                    "type": "string",
+                    "enum": ["Preferences", "Proven Workflows", "Known Pitfalls & Avoid", "Machine & Workspace Facts"],
+                    "description": "Memory section to store this fact under",
+                },
+            },
+            "required": ["fact"],
+        },
+    ),
 ]
 
 
@@ -362,7 +396,12 @@ class FreefallLiveAgent(LiveAgent):
 
     async def start(self) -> None:
         tools = FREEFALL_LIVE_TOOLS if self.s.settings.proactive_ask else [t for t in FREEFALL_LIVE_TOOLS if t.name != "ask"]
-        await self.backend.connect(FREEFALL_LIVE_PROMPT, tools)
+        sys_prompt = FREEFALL_LIVE_PROMPT
+        if getattr(self.s.settings, "memory_enabled", True):
+            harness_ctx = await asyncio.to_thread(build_agent_context, "", 1800)
+            if harness_ctx:
+                sys_prompt = f"{sys_prompt}\n\n{harness_ctx}"
+        await self.backend.connect(sys_prompt, tools)
         self.metrics.started_t = self.s.clock.now()
         self.loops = [
             asyncio.create_task(self._events()),
@@ -429,6 +468,13 @@ class FreefallLiveAgent(LiveAgent):
             self.s.engine.mark_activity()
         if ev.kind == "transcript_in" and ev.text:
             self.s.record_event("transcript", role="user", text=ev.text, final=bool(ev.final))
+            if ev.final:
+                self.s._session_turns += 1
+                self.s._last_user_task = ev.text.strip()
+                low_tx = ev.text.strip().lower()
+                if any(k in low_tx for k in ("screen", "monitor", "display")):
+                    if dm := resolve_display_by_name(ev.text):
+                        self.s.switch_to_display(dm[0], reason=f'"{dm[1]["label"]}"')
             if ev.final and self.s.settings.instant_commands:
                 intent = instant.match(ev.text, platform="windows")
                 if intent is not None and intent.kind == "open":
@@ -458,16 +504,24 @@ class FreefallLiveAgent(LiveAgent):
             self.s.engine.usage_updated.emit(payload)
 
     async def _tool(self, ev) -> None:
-        if ev.name not in ("ask", "watch"):
+        if ev.name not in ("ask", "watch", "switch_screen", "remember"):
             if ev.name == "act":
                 self.s.engine.dismiss_prompt_requested.emit()
             await super()._tool(ev)
+            if ev.name == "act":
+                lines = ev.args.get("lines") if isinstance(ev.args, dict) else None
+                if isinstance(lines, list) and lines:
+                    self.s._session_worked.append(str(lines[-1])[:80])
             return
         t0 = self.s.clock.now()
         self.last_tool_t = t0
         try:
             if ev.name == "ask":
                 result = await self.tool_ask(**ev.args)
+            elif ev.name == "switch_screen":
+                result = await self.tool_switch_screen(**ev.args)
+            elif ev.name == "remember":
+                result = await self.tool_remember(**ev.args)
             else:
                 result = await self.tool_watch(**ev.args)
         except asyncio.CancelledError:
@@ -479,9 +533,30 @@ class FreefallLiveAgent(LiveAgent):
             raise
         except Exception as exc:
             result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:200]}
+            self.s._session_failed.append(str(result["error"])[:80])
         self.last_tool_t = self.s.clock.now()
         self.s.record_event(ev.name, args=ev.args, result=result)
         await self._reply(ev, result)
+
+    async def tool_switch_screen(self, screen: str = "") -> dict:
+        match = await asyncio.to_thread(resolve_display_by_name, str(screen or ""))
+        if match is None:
+            return {"ok": False, "error": f"Unknown screen {screen!r}; try left, middle, right, main, or 1/2/3."}
+        disp, meta = match
+        self.s.switch_to_display(disp, reason=meta["label"])
+        await asyncio.sleep(0.35)
+        fr = self.s.ring.newest()
+        if fr is not None:
+            await self.backend.send_frame(fr)
+            self.s.engine.screenshot_updated.emit(fr.jpeg)
+        self.s._session_worked.append(f"switched to {meta['position']} screen")
+        return {"ok": True, "display": meta["index"], "position": meta["position"], "label": meta["label"]}
+
+    async def tool_remember(self, fact: str = "", category: str = "Preferences") -> dict:
+        msg = await asyncio.to_thread(remember_fact, str(fact or ""), str(category or "Preferences"))
+        self.s.engine.log_entry.emit("done", msg)
+        self.s._session_worked.append(msg[:80])
+        return {"ok": True, "note": msg}
 
     async def tool_draw(self, lines: list[str] | str = ()) -> dict:
         """Allow up to 32 drawing lines per call for freehand sketches and boards."""
@@ -629,6 +704,11 @@ class _LocalLiveSession:
         self._delegate_note: str = ""
         self._stopped_ids: set[int] = set()
         self._last_spoken_open: tuple[str, float] | None = None
+        self._session_start_t = time.monotonic()
+        self._session_turns = 0
+        self._last_user_task = ""
+        self._session_worked: list[str] = []
+        self._session_failed: list[str] = []
         self._log_lock = threading.Lock()
         RUNS_DIR.mkdir(parents=True, exist_ok=True)
         self.log_path = RUNS_DIR / f"live-{time.strftime('%Y%m%d-%H%M%S')}.jsonl"
@@ -651,14 +731,8 @@ class _LocalLiveSession:
             gate=ChangeGate(float(self.settings.change_threshold), 2.0),
         ).start()
 
-    def maybe_follow_cursor_display(self) -> None:
-        if int(self.settings.display) != 0:
-            return
-        try:
-            cur = pick_display(0)
-        except Exception:
-            return
-        if cur.display_id == self.display.display_id:
+    def switch_to_display(self, cur, reason: str = "") -> None:
+        if cur is None or cur.display_id == self.display.display_id:
             return
         old = self.capturer
         self.display = cur
@@ -669,8 +743,18 @@ class _LocalLiveSession:
             pass
         if self.uia is not None:
             self.uia.invalidate()
-        self.record_event("display_switch", display_id=cur.display_id)
-        self.engine.log_entry.emit("meta", f"Followed cursor to Display {cur.display_id} ({int(cur.width_pt)}×{int(cur.height_pt)})")
+        self.record_event("display_switch", display_id=cur.display_id, reason=reason)
+        tag = reason or f"Display {cur.display_id} ({int(cur.width_pt)}×{int(cur.height_pt)})"
+        self.engine.log_entry.emit("meta", f"Capture switched -> {tag}")
+
+    def maybe_follow_cursor_display(self) -> None:
+        if int(self.settings.display) != 0:
+            return
+        try:
+            cur = pick_display(0)
+        except Exception:
+            return
+        self.switch_to_display(cur, reason=f"cursor on Display {cur.display_id} ({int(cur.width_pt)}×{int(cur.height_pt)})")
 
     def record_event(self, kind: str, **payload: Any) -> None:
         entry = {"ts": round(time.time(), 3), "t": round(self.clock.now(), 3), "kind": kind, **payload}
@@ -692,6 +776,19 @@ class _LocalLiveSession:
         return await asyncio.to_thread(self.uia.query, frame, self.display)
 
     def close_capture(self) -> None:
+        if self._session_turns > 0 and getattr(self.settings, "memory_enabled", True):
+            record_experience_async(
+                source="live",
+                task=self._last_user_task or "Freefall Live voice/screen session",
+                status="done" if not self._session_failed else "partial",
+                turns=self._session_turns,
+                commands=len(self._session_worked),
+                duration_s=time.monotonic() - self._session_start_t,
+                display=f"Display id={self.display.display_id}",
+                worked=list(dict.fromkeys(self._session_worked))[-4:],
+                failed=list(dict.fromkeys(self._session_failed))[-4:],
+                lesson=(self.live.agent_text[-140:] if self.live and self.live.agent_text else ""),
+            )
         self.record_event("session.end")
         with self._log_lock:
             fp, self._log_fp = self._log_fp, None

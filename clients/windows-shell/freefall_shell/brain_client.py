@@ -27,7 +27,7 @@ from freefall.safety.killswitch import KillSwitch
 from freefall.types import Frame
 
 from .settings import AppSettings
-from .win_open import display_for_hwnd, foreground_display, open_target_with_hwnd
+from .win_open import display_for_hwnd, foreground_display, open_target_with_hwnd, resolve_display_by_name
 
 _HEADER = struct.Struct(">BdI")
 
@@ -276,6 +276,9 @@ class BrainClientBridge(QObject):
             if state == "active" and title:
                 self._active_task = True
                 self._active_display_id = None
+                if disp_match := resolve_display_by_name(title):
+                    self._active_display_id = disp_match[0].display_id
+                    self.log_entry.emit("meta", f"MCP routed to {disp_match[1]['label']}")
                 self.transcript_updated.emit(title)
                 self.log_entry.emit("task", f'MCP task #{d.get("task_id")}: "{title[:120]}"')
                 await self._push_frame()

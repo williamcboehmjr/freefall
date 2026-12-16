@@ -20,8 +20,16 @@ from freefall.server.dispatch import SessionBrain
 from freefall.types import DisplayGeometry, Frame
 
 from .decisions import estimate_initial_budget, evaluate_progress
+from .memory import build_agent_context, record_experience_async
+from .settings import load_settings
 from .verifier import extract_partial_report, extract_screen_answer
-from .win_open import describe_open_windows, display_for_hwnd, foreground_display, open_target_with_hwnd
+from .win_open import (
+    describe_open_windows,
+    display_for_hwnd,
+    foreground_display,
+    open_target_with_hwnd,
+    resolve_display_by_name,
+)
 
 _HARD_MAX_TURNS = 36
 _CLICK_TWO_NUMS = re.compile(r"^click\s+(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$|^click\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)$", re.I)
@@ -259,12 +267,36 @@ class SmartBrainMixin:
         first = await self.ring.wait_first(timeout=5.0)
         if first is None:
             return RunResult("error", error="no frames captured")
+
+        target_disp_label = ""
+        if disp_match := await asyncio.to_thread(resolve_display_by_name, task):
+            target_disp, disp_meta = disp_match
+            target_disp_label = str(disp_meta.get("label") or "")
+            cb_init = getattr(self, "_switch_display_cb", None) or getattr(self.executor, "_switch_display_cb", None)
+            if cb_init is not None:
+                cb_init(target_disp)
+                await asyncio.sleep(0.35)
+                first = self.ring.newest() or first
+                self.print(f"switched capture -> {target_disp_label} per user screen reference")
+                self._log("spatial_display_route", display=target_disp_label, display_id=target_disp.display_id)
+                self.hints.append(
+                    f"Screen capture is ALREADY focused on the user's requested {target_disp_label}. Look at this frame directly; do not open Display Settings."
+                )
+
         if self.transcript:
             await self.ground_target(self.transcript[-1], first)
         else:
             await self.ground_target(task, first)
 
-        # Inject multi-monitor inventory + native `open` guidance so the planner never blindly loops on Start/taskbar
+        # Inject durable agent harness + multi-monitor inventory + native `open` guidance
+        try:
+            mem_on = bool(load_settings().memory_enabled)
+        except Exception:
+            mem_on = True
+        if mem_on:
+            harness_ctx = await asyncio.to_thread(build_agent_context, task, 2100)
+            if harness_ctx:
+                self.hints.append(harness_ctx)
         win_summary = await asyncio.to_thread(describe_open_windows)
         self.hints.append(
             f'{win_summary}\nIMPORTANT: To switch to or open an app, ALWAYS write `open "Chrome"` (etc.) — never press win or click taskbar icons. Screen capture automatically switches to whichever monitor holds the target app.'
@@ -462,6 +494,37 @@ class SmartBrainMixin:
             commands=result.commands,
             error=result.error,
         )
+        if not self.cfg.dry_run and result.status != "stopped":
+            try:
+                mem_on = bool(load_settings().memory_enabled)
+            except Exception:
+                mem_on = True
+            if mem_on:
+                worked = list(dict.fromkeys(str(c).strip() for c in self.confirmed if str(c).strip()))[-4:]
+                failed_list: list[str] = [str(x).strip() for x in getattr(self, "_repeat_blocked", [])[:2] if str(x).strip()]
+                if result.error:
+                    failed_list.append(str(result.error).strip())
+                lesson_txt = (
+                    (result.summary or "").strip()
+                    if result.status == "done"
+                    else f"{result.status}: {(result.error or result.summary or '').strip()}"
+                )
+                cur_f = self.ring.newest()
+                cur_disp_s = target_disp_label or (
+                    f"Display id={cur_f.display.display_id}" if cur_f and cur_f.display else ""
+                )
+                record_experience_async(
+                    source="session" if isinstance(self, SessionBrain) else "cli",
+                    task=task,
+                    status=result.status,
+                    turns=turn,
+                    commands=result.commands,
+                    duration_s=self.clock.now() - start,
+                    display=cur_disp_s,
+                    worked=worked,
+                    failed=failed_list,
+                    lesson=lesson_txt,
+                )
         return result
 
 
