@@ -59,10 +59,43 @@ class FreefallRunner(QObject):
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self.owned_paths: set[str] = set()
+        self._pause_file = RUNS_DIR / ".pause"
+        self._paused = False
 
     @property
     def is_running(self) -> bool:
         return self._running
+
+    @property
+    def is_paused(self) -> bool:
+        return self._paused
+
+    def _clear_pause_file(self) -> None:
+        self._paused = False
+        try:
+            if self._pause_file.exists():
+                self._pause_file.unlink()
+        except OSError:
+            pass
+
+    def pause(self) -> None:
+        if not self._running or self._paused:
+            return
+        self._paused = True
+        try:
+            RUNS_DIR.mkdir(parents=True, exist_ok=True)
+            self._pause_file.write_text("1", encoding="utf-8")
+        except OSError:
+            pass
+        self.state_changed.emit("paused")
+        self.log_entry.emit("meta", "Paused task (click ▶ to resume or ⏹ to stop).")
+
+    def resume(self) -> None:
+        if not self._running or not self._paused:
+            return
+        self._clear_pause_file()
+        self.state_changed.emit("thinking")
+        self.log_entry.emit("meta", "Resumed task.")
 
     def start_task(self, task: str, settings: AppSettings) -> None:
         if self._running:
@@ -73,6 +106,7 @@ class FreefallRunner(QObject):
             return
         self._cancel = False
         self._running = True
+        self._clear_pause_file()
         self._thread = threading.Thread(
             target=self._run_loop,
             args=(clean, settings),
@@ -84,6 +118,7 @@ class FreefallRunner(QObject):
         """Kill switch: kill subprocess tree and abort continuation loop immediately."""
         self._cancel = True
         self._running = False
+        self._clear_pause_file()
         with self._lock:
             proc = self._proc
         if proc is not None and proc.poll() is None:
@@ -208,6 +243,7 @@ class FreefallRunner(QObject):
             self.state_changed.emit("idle")
             self.finished.emit(False, f"Error: {exc}", [str(exc)])
         finally:
+            self._clear_pause_file()
             self._running = False
 
     def _execute_single_cli(self, prompt: str, toml_path: Path, settings: AppSettings) -> str:
@@ -241,6 +277,8 @@ class FreefallRunner(QObject):
             str(settings.app_response_timeout_s),
             "--runs-dir",
             str(RUNS_DIR),
+            "--pause-file",
+            str(self._pause_file),
             "--text",
             prompt,
         ]

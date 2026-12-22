@@ -531,6 +531,7 @@ class StatusPill(QWidget):
             "listening": (ac, "Live"),
             "thinking": (hov, "Thinking"),
             "acting": (ac, "Acting"),
+            "paused": ("#F59E0B", "Paused"),
         }
         dot_color, text = colors.get(state, ("#7C859B", state.title()))
         self._dot.setStyleSheet(f"border: none; background: transparent; color: {dot_color}; font-size: 10px;")
@@ -568,6 +569,8 @@ class FreefallPanel(QWidget):
 
     task_submitted = Signal(str)
     mic_toggled = Signal()
+    pause_clicked = Signal()
+    resume_clicked = Signal()
     stop_clicked = Signal()
     settings_clicked = Signal()
     hide_to_tray_clicked = Signal()
@@ -691,19 +694,39 @@ class FreefallPanel(QWidget):
         body_lay.setContentsMargins(0, 0, 0, 0)
         body_lay.setSpacing(10)
 
-        # Prompt bar
+        # Prompt bar with inline Play / Pause / Stop transport controls
+        self._state = "idle"
         prompt_row = QHBoxLayout()
-        prompt_row.setSpacing(7)
+        prompt_row.setSpacing(5)
         self._input = QLineEdit()
         self._input.setPlaceholderText("Speak with Ctrl+Alt+Space or type a task…")
         self._input.returnPressed.connect(self._submit_input)
-        self._run_btn = QPushButton("Run")
-        self._run_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._run_btn.setFixedHeight(32)
-        self._run_btn.clicked.connect(self._submit_input)
+
+        self._play_btn = QPushButton("▶")
+        self._play_btn.setToolTip("Run task / Resume")
+        self._play_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._play_btn.setFixedSize(32, 32)
+        self._play_btn.clicked.connect(self._on_play_click)
+
+        self._pause_btn = QPushButton("⏸")
+        self._pause_btn.setToolTip("Pause running task")
+        self._pause_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._pause_btn.setFixedSize(32, 32)
+        self._pause_btn.setEnabled(False)
+        self._pause_btn.clicked.connect(self.pause_clicked.emit)
+
+        self._stop_btn = QPushButton("⏹")
+        self._stop_btn.setToolTip("Stop everything (Esc)")
+        self._stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._stop_btn.setFixedSize(32, 32)
+        self._stop_btn.clicked.connect(self.stop_clicked.emit)
+
         prompt_row.addWidget(self._input, 1)
-        prompt_row.addWidget(self._run_btn)
+        prompt_row.addWidget(self._play_btn)
+        prompt_row.addWidget(self._pause_btn)
+        prompt_row.addWidget(self._stop_btn)
         body_lay.addLayout(prompt_row)
+        self._style_transport("idle")
 
         # Section 1: Transcript & Plan
         tx_wrap = QWidget()
@@ -788,11 +811,7 @@ class FreefallPanel(QWidget):
             f"border-radius: 8px; padding: 0 8px; font-size: 10px; font-weight: 600; color: #D8DDFB; }}"
             f"QPushButton:hover {{ background: {_rgba(ac, 0.28)}; }}"
         )
-        self._run_btn.setStyleSheet(
-            f"QPushButton {{ background-color: {ac}; border: none; border-radius: 9px; "
-            f"padding: 0 14px; color: #FFFFFF; font-size: 12px; font-weight: 600; }}"
-            f"QPushButton:hover {{ background-color: {hov}; }}"
-        )
+        self._style_transport(self._state)
         self._tx_box.setStyleSheet(
             f"background: {_rgba(ac, 0.08)}; border: 1px solid {_rgba(ac, 0.24)}; border-radius: 10px;"
         )
@@ -864,6 +883,48 @@ class FreefallPanel(QWidget):
         short = provider.split(":", 1)[-1].removeprefix("gemini-")[:12]
         self._model_btn.setText(short or "Custom")
 
+    def _on_play_click(self) -> None:
+        if self._state == "paused":
+            self.resume_clicked.emit()
+        else:
+            self._submit_input()
+
+    def _style_transport(self, state: str) -> None:
+        ac, hov = _accent_pair(self._accent)
+        active_run = state in ("thinking", "acting")
+        paused = state == "paused"
+        self._play_btn.setToolTip("Resume paused task" if paused else "Run task")
+        if paused:
+            self._play_btn.setStyleSheet(
+                "QPushButton { background: #F59E0B; border: none; border-radius: 9px; color: #0B0D14; font-size: 13px; font-weight: 700; }"
+                "QPushButton:hover { background: #FBBF24; }"
+            )
+        else:
+            self._play_btn.setStyleSheet(
+                f"QPushButton {{ background: {ac}; border: none; border-radius: 9px; color: #FFFFFF; font-size: 13px; font-weight: 700; }}"
+                f"QPushButton:hover {{ background: {hov}; }}"
+            )
+        self._pause_btn.setEnabled(active_run)
+        if active_run:
+            self._pause_btn.setStyleSheet(
+                "QPushButton { background: rgba(245, 158, 11, 0.22); border: 1px solid rgba(245, 158, 11, 0.55); border-radius: 9px; color: #FCD34D; font-size: 13px; }"
+                "QPushButton:hover { background: rgba(245, 158, 11, 0.35); }"
+            )
+        else:
+            self._pause_btn.setStyleSheet(
+                "QPushButton { background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 9px; color: #5C6478; font-size: 13px; }"
+            )
+        if active_run or paused or state == "listening":
+            self._stop_btn.setStyleSheet(
+                "QPushButton { background: rgba(239, 68, 68, 0.26); border: 1px solid rgba(239, 68, 68, 0.62); border-radius: 9px; color: #FCA5A5; font-size: 13px; }"
+                "QPushButton:hover { background: rgba(239, 68, 68, 0.42); color: #FFFFFF; }"
+            )
+        else:
+            self._stop_btn.setStyleSheet(
+                "QPushButton { background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.10); border-radius: 9px; color: #9BA3B8; font-size: 13px; }"
+                "QPushButton:hover { background: rgba(239, 68, 68, 0.25); color: #FCA5A5; }"
+            )
+
     def _submit_input(self) -> None:
         text = self._input.text().strip()
         if text:
@@ -871,12 +932,14 @@ class FreefallPanel(QWidget):
             self.task_submitted.emit(text)
 
     def set_state(self, state: str) -> None:
+        self._state = state
         ac, _ = _accent_pair(self._accent)
         styles = {
             "idle": ("rgba(255, 255, 255, 0.06)", "rgba(255, 255, 255, 0.10)", "#9BA3B8", "IDLE"),
             "listening": (_rgba(ac, 0.24), _rgba(ac, 0.42), "#E0E7FF", "LIVE"),
             "thinking": (_rgba(ac, 0.16), _rgba(ac, 0.34), "#C7D2FE", "THINKING"),
             "acting": (_rgba(ac, 0.28), _rgba(ac, 0.50), "#FFFFFF", "ACTING"),
+            "paused": ("rgba(245, 158, 11, 0.22)", "rgba(245, 158, 11, 0.52)", "#FCD34D", "PAUSED"),
         }
         bg, brd, fg, label = styles.get(state, styles["idle"])
         self._state_badge.setText(label)
@@ -884,6 +947,7 @@ class FreefallPanel(QWidget):
             f"background: {bg}; border: 1px solid {brd}; "
             f"border-radius: 9px; padding: 2px 8px; font-size: 10px; font-weight: 700; color: {fg};"
         )
+        self._style_transport(state)
 
     def set_token_usage(self, usage: dict) -> None:
         total = int(usage.get("total") or 0)
@@ -1750,7 +1814,7 @@ class SettingsDialog(QDialog):
         for lm in ("gemini-4-live", "gemini-3.8-live"):
             self._live_model.addItem(lm)
         self._live_model.setCurrentText(s.live_model)
-        f_mod.addRow("Live voice model", self._live_model)
+        f_mod.addRow("Live model (Gemini Live only)", self._live_model)
 
         self._grounder = QComboBox()
         self._grounder.setEditable(True)
@@ -1831,15 +1895,18 @@ class SettingsDialog(QDialog):
             "Voice & Audio",
             "Configure Gemini Live talkback, speech detection, and audio devices.",
         )
-        self._voice = QCheckBox("Enable agent voice talkback (Gemini Live audio)")
+        self._voice = QCheckBox("Enable agent voice talkback (Local Kokoro TTS / Gemini Live audio)")
         self._voice.setChecked(s.voice_enabled)
+        self._local_chat = QCheckBox("Back-and-forth local voice chat with Ollama (Gemma 4 + Kokoro TTS)")
+        self._local_chat.setChecked(bool(getattr(s, "local_chat_enabled", True)))
         self._silence_gate = QCheckBox("Local mic silence gate (drop silent audio before streaming)")
         self._silence_gate.setChecked(s.mic_silence_gate)
         self._pause_idle_frames = QCheckBox("Pause screen video stream while idle (saves Live video tokens)")
         self._pause_idle_frames.setChecked(s.pause_idle_frames)
         v_aud.insertWidget(2, self._voice)
-        v_aud.insertWidget(3, self._silence_gate)
-        v_aud.insertWidget(4, self._pause_idle_frames)
+        v_aud.insertWidget(3, self._local_chat)
+        v_aud.insertWidget(4, self._silence_gate)
+        v_aud.insertWidget(5, self._pause_idle_frames)
 
         self._voice_backend = QComboBox()
         self._voice_backend.addItem("Local Whisper (Fast, no talkback)", "local-whisper")
@@ -2047,6 +2114,7 @@ class SettingsDialog(QDialog):
         self._change_thr.setValue(d.change_threshold)
         self._voice_backend.setCurrentIndex(max(0, self._voice_backend.findData(d.voice_backend)))
         self._stt_model.setCurrentText(d.stt_model)
+        self._local_chat.setChecked(d.local_chat_enabled)
         self._voice.setChecked(d.voice_enabled)
         self._silence_gate.setChecked(d.mic_silence_gate)
         self._pause_idle_frames.setChecked(d.pause_idle_frames)
@@ -2093,6 +2161,8 @@ class SettingsDialog(QDialog):
             change_threshold=float(self._change_thr.value()),
             voice_backend=str(self._voice_backend.currentData() or "local-whisper"),
             stt_model=self._stt_model.currentText().strip() or "large-v3-turbo",
+            local_chat_enabled=self._local_chat.isChecked(),
+            local_tts_voice=getattr(self._settings, "local_tts_voice", "af_heart"),
             voice_enabled=self._voice.isChecked(),
             mic_silence_gate=self._silence_gate.isChecked(),
             pause_idle_frames=self._pause_idle_frames.isChecked(),

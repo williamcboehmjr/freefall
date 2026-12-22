@@ -79,6 +79,7 @@ class LocalWhisperListener(QObject):
     live_state_changed = Signal(bool, str)  # on, error
     state_changed = Signal(str)  # idle | listening | thinking
     audio_level = Signal(float)  # 0..1
+    speech_started = Signal()  # emitted on speech onset for instant TTS barge-in
     transcript_final = Signal(str)
     log_entry = Signal(str, str)  # kind, text
 
@@ -249,6 +250,7 @@ class LocalWhisperListener(QObject):
                         in_speech = True
                         speech_start_t = now
                         speech_buf = list(pre_roll)
+                        self.speech_started.emit()
                     speech_buf.append(chunk)
                     last_voice_t = now
                     if (now - speech_start_t) >= 15.0:

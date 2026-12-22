@@ -13,7 +13,7 @@ from PIL import Image
 import freefall.brain.loop as _loop_mod
 from freefall.act.executor import ExecResult, Executor
 from freefall.brain.loop import Brain, RunResult
-from freefall.commands import Command, LineParser, Parsed, quote
+from freefall.commands import POINTER, Command, LineParser, Parsed, quote
 from freefall.live.agent import diff_box
 from freefall.safety.gate import Verdict
 from freefall.server.dispatch import SessionBrain
@@ -107,6 +107,8 @@ class SmartExecutor(Executor):
     def __init__(self, backend, clock, killswitch=None, live: bool = False, switch_display_cb=None) -> None:
         super().__init__(backend, clock, killswitch, live=live)
         self._switch_display_cb = switch_display_cb
+        self._last_agent_mouse_t: float = 0.0
+        self._last_agent_pos: tuple[float, float] | None = None
 
     async def execute(self, cmd: Command, frame: Frame | None) -> ExecResult:
         if cmd.verb == "open":
@@ -120,7 +122,18 @@ class SmartExecutor(Executor):
             if not ok:
                 res.error = msg
             return res
-        return await super().execute(cmd, frame)
+        is_ptr = cmd.verb in POINTER
+        if is_ptr:
+            self._last_agent_mouse_t = time.monotonic()
+        try:
+            return await super().execute(cmd, frame)
+        finally:
+            if is_ptr:
+                self._last_agent_mouse_t = time.monotonic()
+                px = cmd.args.get("x", cmd.args.get("x1"))
+                py = cmd.args.get("y", cmd.args.get("y1"))
+                if px is not None and py is not None:
+                    self._last_agent_pos = (float(px), float(py))
 
 
 def _frames_similar(jpeg_a: bytes | None, jpeg_b: bytes | None, thresh: float = 0.015) -> bool:
@@ -149,6 +162,25 @@ class SmartBrainMixin:
         self._last_opened_app: str = ""
         self._force_stuck_reason = ""
         self._retried_zero = False
+        self._last_turn_sig: tuple[str, ...] = ()
+        self._turn_repeat_streak = 0
+        if not hasattr(self, "_pause_file"):
+            self._pause_file = None
+
+    async def _wait_if_paused(self) -> None:
+        pf = getattr(self, "_pause_file", None)
+        if pf is None:
+            return
+        paused_logged = False
+        while pf.exists() and not self.killswitch.stopped:
+            if not paused_logged:
+                self.print("PAUSED by user")
+                self._log("paused")
+                paused_logged = True
+            await asyncio.sleep(0.15)
+        if paused_logged and not self.killswitch.stopped:
+            self.print("RESUMED by user")
+            self._log("resumed")
 
     def _is_duplicate_click(self, cmd: Command, frame: Frame) -> bool:
         self._init_smart_state()
@@ -164,6 +196,16 @@ class SmartBrainMixin:
 
     async def _dispatch(self, cmd: Command, timing, frame: Frame, assessment=None) -> None:
         self._init_smart_state()
+        await self._wait_if_paused()
+        if self.killswitch.stopped:
+            self._not_run(cmd)
+            if assessment is not None:
+                assessment.cancel()
+            await self.gate.finalize(cmd, Verdict("deny", "stopped"))
+            timing.extra["verdict"] = "deny"
+            timing.extra.setdefault("cmd_id", "stopped")
+            self._finish_timing(timing)
+            return
         if not self.cfg.dry_run and not self._releasing and self._is_duplicate_click(cmd, frame):
             x, y = int(cmd.args["x"]), int(cmd.args["y"])
             self._dup_click_streak += 1
@@ -346,6 +388,11 @@ class SmartBrainMixin:
                 result.status = "stopped"
                 result.summary = self.killswitch.reason or "stopped"
                 break
+            await self._wait_if_paused()
+            if self.killswitch.stopped:
+                result.status = "stopped"
+                result.summary = self.killswitch.reason or "stopped"
+                break
             if self.clock.now() - start > self.cfg.max_seconds:
                 result.status = "timeout"
                 break
@@ -455,6 +502,32 @@ class SmartBrainMixin:
                 break
 
             await self._settle()
+            # Turn-level loop breaker: catch identical repeated command sequences (e.g. local VLMs looping ctrl+t / type)
+            turn_sig = tuple(
+                str(c).strip().lower()
+                for c in getattr(self, "_turn_actions", [])
+                if not str(c).strip().lower().startswith("wait")
+            )
+            if turn_sig and not self.cfg.dry_run:
+                if turn_sig == self._last_turn_sig:
+                    self._turn_repeat_streak += 1
+                    if self._turn_repeat_streak == 2:
+                        self.print("loop warning: repeated identical turn twice")
+                        self._log("loop_warning", turn=turn, sig=list(turn_sig))
+                        self.feedback.append(
+                            "LOOP DETECTED: You repeated the exact same commands twice. Inspect the current screen — "
+                            'if the goal is already visible, call done "..." immediately; otherwise use a different action.'
+                        )
+                    elif self._turn_repeat_streak >= 3:
+                        self.print("loop halted: 3 identical consecutive turns")
+                        self._log("loop_halted", turn=turn, sig=list(turn_sig))
+                        result.status = "stuck"
+                        result.error = "loop breaker halted 3 identical consecutive turns"
+                        break
+                else:
+                    self._last_turn_sig = turn_sig
+                    self._turn_repeat_streak = 1
+
             # Follow the foreground window automatically if an action activated an app on another monitor
             cb = getattr(self, "_switch_display_cb", None)
             if cb is not None and not self.cfg.dry_run:

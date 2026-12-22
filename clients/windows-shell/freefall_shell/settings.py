@@ -52,7 +52,9 @@ class AppSettings:
     # Voice & Audio
     voice_backend: str = "local-whisper"  # local-whisper | gemini-live
     stt_model: str = "large-v3-turbo"  # large-v3-turbo | distil-large-v3 | base.en
-    voice_enabled: bool = False
+    local_chat_enabled: bool = True
+    local_tts_voice: str = "af_heart"
+    voice_enabled: bool = True
     live_silence_ms: int = 450
     mic_silence_gate: bool = True
     pause_idle_frames: bool = True
