@@ -56,7 +56,7 @@ from PySide6.QtWidgets import (
 from freefall.capture.displays import list_displays
 
 from .memory import AGENT_DIR, compact_memory, get_memory_stats, refresh_environment
-from .settings import KOKORO_VOICES, AppSettings, list_audio_devices, list_ollama_models
+from .settings import KOKORO_VOICES, AppSettings, get_ollama_base_url, list_audio_devices, list_ollama_models
 from .win_open import choose_callout_anchor, foreground_window_rect
 
 ACCENT_PRESETS = (
@@ -368,6 +368,43 @@ class CollapsibleSection(QWidget):
         else:
             self._wrap.setVisible(False)
         self.height_changing.emit()
+
+
+def _activate_macos_app() -> None:
+    """Bring the LSUIElement app forward on macOS so popup menus and dialogs stay visible."""
+    if sys.platform != "darwin":
+        return
+    try:
+        from AppKit import NSApplication
+
+        NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+    except Exception:
+        pass
+
+
+def _apply_macos_popup_level(widget: QWidget) -> None:
+    """Keep a Qt popup menu above floating NSFloatingWindowLevel+1 tool windows on macOS."""
+    if sys.platform != "darwin":
+        return
+    try:
+        import objc
+        from AppKit import (
+            NSPopUpMenuWindowLevel,
+            NSWindowCollectionBehaviorCanJoinAllSpaces,
+            NSWindowCollectionBehaviorFullScreenAuxiliary,
+        )
+
+        view = objc.objc_object(c_void_p=int(widget.winId()))
+        ns_win = view.window() if view is not None else None
+        if ns_win is not None:
+            ns_win.setHidesOnDeactivate_(False)
+            ns_win.setLevel_(NSPopUpMenuWindowLevel)
+            ns_win.setCollectionBehavior_(
+                NSWindowCollectionBehaviorCanJoinAllSpaces
+                | NSWindowCollectionBehaviorFullScreenAuxiliary
+            )
+    except Exception:
+        pass
 
 
 def _apply_macos_floating(widget: QWidget) -> None:
@@ -729,9 +766,11 @@ class FreefallPanel(QWidget):
 
         self._model_idx = 0
         self._active_provider = self._MODELS[0][1]
+        self._ollama_base_url = ""
         self._model_btn = QPushButton("Hydrogen ▾")
         self._model_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._model_btn.setFixedHeight(24)
+        self._model_btn.setMaximumWidth(155)
         self._model_btn.setToolTip("Switch planner / vision model (Gemini or installed Ollama models)")
         self._model_btn.clicked.connect(self._show_model_menu)
 
@@ -938,8 +977,15 @@ class FreefallPanel(QWidget):
 
     def _refit_height(self) -> None:
         self.setFixedWidth(self._panel_width)
-        target_h = 62 if self._collapsed else max(130, self.sizeHint().height())
-        self.resize(self._panel_width, target_h)
+        if self._collapsed:
+            self.setMinimumHeight(62)
+            self.setMaximumHeight(62)
+            self.resize(self._panel_width, 62)
+        else:
+            self.setMinimumHeight(0)
+            self.setMaximumHeight(16777215)
+            target_h = max(130, self.sizeHint().height())
+            self.resize(self._panel_width, target_h)
 
     def fade_show(self) -> None:
         self._fade.stop()
@@ -967,10 +1013,13 @@ class FreefallPanel(QWidget):
         self._fade.setEndValue(0.0)
         self._fade.start()
 
+    def set_ollama_base_url(self, url: str) -> None:
+        self._ollama_base_url = (url or "").strip()
+
     @staticmethod
     def _format_model_label(provider: str) -> str:
         clean = (provider or "").strip()
-        for label, spec in LiveLogPanel._MODELS:
+        for label, spec in FreefallPanel._MODELS:
             if spec == clean:
                 return label
         low = clean.lower()
@@ -1000,7 +1049,7 @@ class FreefallPanel(QWidget):
             act.setChecked(spec == self._active_provider)
             act.triggered.connect(lambda _checked=False, sp=spec: self._select_model(sp))
             menu.addAction(act)
-        local_models = list_ollama_models()
+        local_models = list_ollama_models(self._ollama_base_url or None)
         if local_models:
             menu.addSeparator()
             for name in local_models:
@@ -1012,6 +1061,10 @@ class FreefallPanel(QWidget):
                 act.triggered.connect(lambda _checked=False, sp=spec: self._select_model(sp))
                 menu.addAction(act)
         pos = self._model_btn.mapToGlobal(QPoint(0, self._model_btn.height() + 4))
+        if sys.platform == "darwin":
+            _activate_macos_app()
+            self.raise_()
+            menu.aboutToShow.connect(lambda m=menu: QTimer.singleShot(0, lambda: _apply_macos_popup_level(m)))
         menu.exec(pos)
 
     def set_model(self, provider: str) -> None:
@@ -1172,7 +1225,14 @@ class FreefallPanel(QWidget):
         self._body.setVisible(not self._collapsed)
         self._collapse_btn.setText("+" if self._collapsed else "–")
         cur = self.geometry()
-        target_h = 62 if self._collapsed else max(130, self.sizeHint().height())
+        if self._collapsed:
+            self.setMinimumHeight(62)
+            self.setMaximumHeight(62)
+            target_h = 62
+        else:
+            self.setMinimumHeight(0)
+            self.setMaximumHeight(16777215)
+            target_h = max(130, self.sizeHint().height())
         self._geom_anim.stop()
         self._geom_anim.setStartValue(cur)
         self._geom_anim.setEndValue(QRect(cur.x(), cur.y(), self._panel_width, target_h))
@@ -2042,12 +2102,16 @@ class SettingsDialog(QDialog):
         self._grounder.setEditable(True)
         f_mod.addRow("Click grounder", self._grounder)
 
+        self._ollama_url = QLineEdit(getattr(s, "ollama_base_url", "") or "http://127.0.0.1:11434")
+        self._ollama_url.setPlaceholderText("http://127.0.0.1:11434 (or LAN IP, e.g. http://192.168.0.2:11434)")
+        f_mod.addRow("Ollama server URL", self._ollama_url)
+
         ref_row = QHBoxLayout()
         ref_row.setContentsMargins(0, 0, 0, 0)
         ref_row.addStretch(1)
         self._refresh_ollama_btn = QPushButton("↻  Refresh Ollama models")
         self._refresh_ollama_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._refresh_ollama_btn.setToolTip("Re-query installed models from http://127.0.0.1:11434")
+        self._refresh_ollama_btn.setToolTip(f"Re-query installed models from {get_ollama_base_url(self._ollama_url.text())}")
         self._refresh_ollama_btn.setStyleSheet(
             "QPushButton { background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.10); "
             "border-radius: 7px; padding: 4px 10px; font-size: 11px; color: #C8CEDD; }"
@@ -2330,7 +2394,10 @@ class SettingsDialog(QDialog):
         self._stack.addWidget(p_mem)
 
     def _populate_model_combos(self, selected_provider: str, selected_grounder: str) -> None:
-        local = [f"ollama:{name}" for name in list_ollama_models()]
+        ollama_url = self._ollama_url.text().strip() or None
+        if hasattr(self, "_refresh_ollama_btn"):
+            self._refresh_ollama_btn.setToolTip(f"Re-query installed models from {get_ollama_base_url(ollama_url)}")
+        local = [f"ollama:{name}" for name in list_ollama_models(ollama_url)]
         planner_items = [
             "gemini:gemini-4-hydrogen",
             "gemini:gemini-3.5-flash-lite",
@@ -2383,6 +2450,7 @@ class SettingsDialog(QDialog):
         self._model.setCurrentText(d.provider)
         self._live_model.setCurrentText(d.live_model)
         self._grounder.setCurrentText(d.grounder)
+        self._ollama_url.setText(d.ollama_base_url)
         self._max_turns.setValue(d.max_turns)
         self._max_tokens.setValue(d.max_tokens)
         self._max_seconds.setValue(int(d.max_seconds))
@@ -2436,6 +2504,7 @@ class SettingsDialog(QDialog):
             provider=self._model.currentText().strip() or "gemini:gemini-4-hydrogen",
             live_model=self._live_model.currentText().strip() or "gemini-4-live",
             grounder=self._grounder.currentText().strip() or "gemini:gemini-3.5-flash-lite",
+            ollama_base_url=get_ollama_base_url(self._ollama_url.text().strip() or None),
             max_turns=int(self._max_turns.value()),
             max_tokens=int(self._max_tokens.value()),
             max_seconds=float(self._max_seconds.value()),

@@ -85,11 +85,18 @@ class LocalGemmaChat(QObject):
     response_ready = Signal(str, str, float)  # reply, action, elapsed_ms
     error = Signal(str)
 
-    def __init__(self, base_url: str = "http://127.0.0.1:11434", parent: QObject | None = None) -> None:
+    def __init__(self, base_url: str | None = None, parent: QObject | None = None) -> None:
         super().__init__(parent)
-        self._base_url = base_url.rstrip("/")
+        from .settings import get_ollama_base_url
+
+        self._base_url = get_ollama_base_url(base_url)
         self._history: list[dict[str, str]] = []
         self._lock = threading.Lock()
+
+    def set_base_url(self, base_url: str | None) -> None:
+        from .settings import get_ollama_base_url
+
+        self._base_url = get_ollama_base_url(base_url)
 
     def reset_history(self) -> None:
         with self._lock:

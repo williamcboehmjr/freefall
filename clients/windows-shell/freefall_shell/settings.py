@@ -32,11 +32,48 @@ KOKORO_VOICES: tuple[str, ...] = (
 )
 
 
-def list_ollama_models(base_url: str = "http://127.0.0.1:11434", timeout: float = 1.5) -> list[str]:
-    """Query local Ollama /api/tags and return deduplicated installed model names in order."""
+def get_ollama_base_url(base_url: str | None = None) -> str:
+    """Resolve the Ollama server base URL (without trailing /v1), honoring settings and env."""
+    raw = (base_url or "").strip()
+    if not raw:
+        raw = (os.environ.get("FREEFALL_OLLAMA_BASE_URL") or os.environ.get("OLLAMA_HOST") or "").strip()
+    if not raw and SETTINGS_PATH.is_file():
+        try:
+            saved = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+            if isinstance(saved, dict):
+                raw = str(saved.get("ollama_base_url") or "").strip()
+        except Exception:
+            pass
+    if not raw:
+        raw = "http://127.0.0.1:11434"
+    if "://" not in raw:
+        raw = f"http://{raw}"
+    raw = raw.rstrip("/")
+    if raw.lower().endswith("/v1"):
+        raw = raw[:-3].rstrip("/")
+    return raw
+
+
+def apply_ollama_env(base_url: str | None = None, env: dict[str, str] | None = None) -> str:
+    """Populate FREEFALL_OLLAMA_BASE_URL (and cleartext opt-in for LAN http://) in env."""
+    from urllib.parse import urlsplit
+
+    target = os.environ if env is None else env
+    base = get_ollama_base_url(base_url)
+    target["FREEFALL_OLLAMA_BASE_URL"] = f"{base}/v1"
+    parts = urlsplit(base)
+    host = (parts.hostname or "").lower()
+    if parts.scheme == "http" and host not in ("127.0.0.1", "localhost", "::1"):
+        target["FREEFALL_ALLOW_CLEARTEXT_BASE_URL"] = "1"
+    return base
+
+
+def list_ollama_models(base_url: str | None = None, timeout: float = 1.5) -> list[str]:
+    """Query Ollama /api/tags and return deduplicated installed model names in order."""
     import urllib.request
 
-    url = f"{base_url.rstrip('/')}/api/tags"
+    resolved = get_ollama_base_url(base_url)
+    url = f"{resolved}/api/tags"
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8", "replace"))
@@ -73,6 +110,7 @@ class AppSettings:
     provider: str = "gemini:gemini-4-hydrogen"
     live_model: str = "gemini-4-live"
     grounder: str = "gemini:gemini-3.5-flash-lite"
+    ollama_base_url: str = "http://127.0.0.1:11434"
     max_turns: int = 20
     max_tokens: int = 2048
     max_seconds: float = 300.0
@@ -139,6 +177,7 @@ def write_freefall_toml(settings: AppSettings) -> Path:
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
     runs_escaped = str(RUNS_DIR).replace("\\", "\\\\")
     lang_escaped = str(settings.stt_language or "").replace('"', "")
+    ollama_v1 = f"{get_ollama_base_url(getattr(settings, 'ollama_base_url', ''))}/v1".replace('"', "")
     toml_text = (
         f"max_turns = {int(settings.max_turns)}\n"
         f"max_tokens = {int(settings.max_tokens)}\n"
@@ -155,6 +194,8 @@ def write_freefall_toml(settings: AppSettings) -> Path:
         f"live_silence_ms = {int(settings.live_silence_ms)}\n"
         f"app_notes = {'true' if settings.app_notes else 'false'}\n"
         f'runs_dir = "{runs_escaped}"\n'
+        f"\n[base_urls]\n"
+        f'ollama = "{ollama_v1}"\n'
     )
     FREEFALL_TOML_PATH.write_text(toml_text, encoding="utf-8")
     return FREEFALL_TOML_PATH

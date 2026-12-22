@@ -33,7 +33,7 @@ from .overlay import ScreenOverlayManager
 from .platform_utils import check_macos_input_permission
 from .run_watcher import RunsWatcher
 from .runner import FreefallRunner
-from .settings import RUNS_DIR, get_gemini_api_key, load_settings, save_settings, sync_start_on_login
+from .settings import RUNS_DIR, apply_ollama_env, get_gemini_api_key, load_settings, save_settings, sync_start_on_login
 from .ui import (
     ActionPromptCard,
     CaptionToast,
@@ -42,6 +42,7 @@ from .ui import (
     SettingsDialog,
     StatusPill,
     TrayController,
+    _activate_macos_app,
 )
 from .voice import VoiceController
 
@@ -245,6 +246,9 @@ class FreefallShell(QObject):
         self.tray.set_accent(s.accent_color)
 
         self.pill.set_hotkey_hint(s.hotkey)
+        apply_ollama_env(getattr(s, "ollama_base_url", None))
+        self.panel.set_ollama_base_url(getattr(s, "ollama_base_url", ""))
+        self.local_chat.set_base_url(getattr(s, "ollama_base_url", None))
         self.panel.set_model(s.provider)
         self.hotkeys.set_hotkey(s.hotkey)
         self.tray.act_mcp_drive.setChecked(bool(s.mcp_drive_consent))
@@ -779,6 +783,8 @@ class FreefallShell(QObject):
         self._set_state("idle")
 
     def _on_tray_activated(self, reason) -> None:
+        if sys.platform == "darwin" and self.tray.tray.contextMenu() is not None:
+            return
         if reason == QSystemTrayIcon.ActivationReason.Trigger:
             self._toggle_visibility()
 
@@ -849,6 +855,7 @@ class FreefallShell(QObject):
             self._show_screen_callout(msg, kind="speech", sticky=False)
 
     def _open_settings(self) -> None:
+        _activate_macos_app()
         if self._settings_dlg is not None and self._settings_dlg.isVisible():
             self._settings_dlg.raise_()
             self._settings_dlg.activateWindow()

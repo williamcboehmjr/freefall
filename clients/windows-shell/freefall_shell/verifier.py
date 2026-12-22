@@ -68,8 +68,11 @@ def _ollama_vision_json(prompt: str, jpeg_bytes: bytes, model: str = "gemma4:12b
         "options": {"temperature": 0.1, "num_predict": 480},
     }
     try:
+        from .settings import get_ollama_base_url
+
+        ollama_url = f"{get_ollama_base_url()}/api/chat"
         with httpx.Client(timeout=timeout) as client:
-            resp = client.post("http://127.0.0.1:11434/api/chat", json=payload)
+            resp = client.post(ollama_url, json=payload)
         if resp.status_code >= 400:
             return None
         content = str(((resp.json().get("message") or {}).get("content")) or "").strip()

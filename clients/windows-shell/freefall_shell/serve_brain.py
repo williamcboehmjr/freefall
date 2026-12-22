@@ -20,7 +20,7 @@ from freefall.server.dispatch import WireGate, scripted
 from freefall.server.session import Session, failure_message, history_hint, log, memory_hint
 
 from .decisions import GeminiDecider
-from .settings import FREEFALL_TOML_PATH, RUNS_DIR, get_gemini_api_key
+from .settings import FREEFALL_TOML_PATH, RUNS_DIR, apply_ollama_env, get_gemini_api_key
 from .smart_brain import SmartSessionBrain
 
 
@@ -130,6 +130,7 @@ class SmartSession(Session):
 def main(argv: list[str] | None = None) -> int:
     ensure_dpi_aware()
     get_gemini_api_key()
+    apply_ollama_env()
 
     p = argparse.ArgumentParser(description="Hardened Freefall Brain Server")
     p.add_argument("--host", default="127.0.0.1")
