@@ -11,8 +11,11 @@ from PySide6.QtCore import (
     QEasingCurve,
     QParallelAnimationGroup,
     QPoint,
+    QPointF,
     QPropertyAnimation,
     QRect,
+    QRectF,
+    QSize,
     QTimer,
     Qt,
     Signal,
@@ -24,6 +27,7 @@ from PySide6.QtGui import (
     QPainter,
     QPen,
     QPixmap,
+    QPolygonF,
 )
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -32,6 +36,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFormLayout,
     QFrame,
+    QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -51,7 +56,7 @@ from PySide6.QtWidgets import (
 from freefall.capture.displays import list_displays
 
 from .memory import AGENT_DIR, compact_memory, get_memory_stats, refresh_environment
-from .settings import AppSettings, list_audio_devices
+from .settings import KOKORO_VOICES, AppSettings, list_audio_devices, list_ollama_models
 from .win_open import choose_callout_anchor, foreground_window_rect
 
 ACCENT_PRESETS = (
@@ -176,6 +181,51 @@ def make_tray_icon(state: str = "idle", accent_hex: str = "#6366F1") -> QIcon:
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(ring_color)
         p.drawEllipse(25, 25, 14, 14)
+    p.end()
+    return QIcon(pix)
+
+
+def _make_transport_icon(kind: str, color_hex: str) -> QIcon:
+    """Crisp minimalist vector transport icon (play / pause / stop) on a 32x32 transparent canvas."""
+    pix = QPixmap(32, 32)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    col = QColor(color_hex)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(col)
+    if kind == "play":
+        poly = QPolygonF([QPointF(9.5, 6.0), QPointF(25.5, 16.0), QPointF(9.5, 26.0)])
+        p.drawPolygon(poly)
+    elif kind == "pause":
+        p.drawRoundedRect(QRectF(8.0, 6.5, 5.5, 19.0), 2.0, 2.0)
+        p.drawRoundedRect(QRectF(18.5, 6.5, 5.5, 19.0), 2.0, 2.0)
+    elif kind == "stop":
+        p.drawRoundedRect(QRectF(7.5, 7.5, 17.0, 17.0), 3.0, 3.0)
+    p.end()
+    return QIcon(pix)
+
+
+def _make_callout_icon(kind: str, color_hex: str) -> QIcon:
+    """Minimalist 24x24 vector icon for callout pin / close buttons."""
+    pix = QPixmap(24, 24)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    col = QColor(color_hex)
+    pen = QPen(col, 1.8)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    if kind == "close":
+        p.drawLine(QPointF(7.5, 7.5), QPointF(16.5, 16.5))
+        p.drawLine(QPointF(16.5, 7.5), QPointF(7.5, 16.5))
+    elif kind == "pin":
+        p.drawLine(QPointF(12.0, 14.0), QPointF(12.0, 19.5))
+        p.drawLine(QPointF(8.0, 13.5), QPointF(16.0, 13.5))
+        p.drawLine(QPointF(9.5, 6.0), QPointF(14.5, 6.0))
+        p.drawLine(QPointF(9.5, 6.0), QPointF(8.5, 13.5))
+        p.drawLine(QPointF(14.5, 6.0), QPointF(15.5, 13.5))
     p.end()
     return QIcon(pix)
 
@@ -571,6 +621,7 @@ class StatusPill(QWidget):
             "listening": (ac, "Live"),
             "thinking": (hov, "Thinking"),
             "acting": (ac, "Acting"),
+            "paused": ("#F59E0B", "Paused"),
         }
         dot_color, text = colors.get(state, ("#7C859B", state.title()))
         self._dot.setStyleSheet(f"border: none; background: transparent; color: {dot_color}; font-size: 10px;")
@@ -615,6 +666,8 @@ class FreefallPanel(QWidget):
 
     task_submitted = Signal(str)
     mic_toggled = Signal()
+    pause_clicked = Signal()
+    resume_clicked = Signal()
     stop_clicked = Signal()
     settings_clicked = Signal()
     hide_to_tray_clicked = Signal()
@@ -675,11 +728,12 @@ class FreefallPanel(QWidget):
         self._tok_badge.hide()
 
         self._model_idx = 0
-        self._model_btn = QPushButton("Hydrogen")
+        self._active_provider = self._MODELS[0][1]
+        self._model_btn = QPushButton("Hydrogen ▾")
         self._model_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._model_btn.setFixedHeight(24)
-        self._model_btn.setToolTip("Switch planner model (Hydrogen / Flash-Lite / Neon)")
-        self._model_btn.clicked.connect(self._cycle_model)
+        self._model_btn.setToolTip("Switch planner / vision model (Gemini or installed Ollama models)")
+        self._model_btn.clicked.connect(self._show_model_menu)
 
         self._stop_btn = QPushButton("Esc×2")
         self._stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -736,19 +790,42 @@ class FreefallPanel(QWidget):
         body_lay.setContentsMargins(0, 0, 0, 0)
         body_lay.setSpacing(10)
 
-        # Prompt bar
+        # Prompt bar with minimalist vector Play / Pause / Stop controls
+        self._state = "idle"
         prompt_row = QHBoxLayout()
-        prompt_row.setSpacing(7)
+        prompt_row.setSpacing(4)
         self._input = QLineEdit()
         self._input.setPlaceholderText("Speak with Ctrl+Alt+Space or type a task…")
         self._input.returnPressed.connect(self._submit_input)
-        self._run_btn = QPushButton("Run")
-        self._run_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._run_btn.setFixedHeight(32)
-        self._run_btn.clicked.connect(self._submit_input)
+
+        self._play_btn = QPushButton("")
+        self._play_btn.setToolTip("Run task / Resume")
+        self._play_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._play_btn.setFixedSize(28, 28)
+        self._play_btn.setIconSize(QSize(13, 13))
+        self._play_btn.clicked.connect(self._on_play_click)
+
+        self._pause_btn = QPushButton("")
+        self._pause_btn.setToolTip("Pause running task")
+        self._pause_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._pause_btn.setFixedSize(28, 28)
+        self._pause_btn.setIconSize(QSize(13, 13))
+        self._pause_btn.setEnabled(False)
+        self._pause_btn.clicked.connect(self.pause_clicked.emit)
+
+        self._stop_btn = QPushButton("")
+        self._stop_btn.setToolTip("Stop everything (Esc)")
+        self._stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._stop_btn.setFixedSize(28, 28)
+        self._stop_btn.setIconSize(QSize(13, 13))
+        self._stop_btn.clicked.connect(self.stop_clicked.emit)
+
         prompt_row.addWidget(self._input, 1)
-        prompt_row.addWidget(self._run_btn)
+        prompt_row.addWidget(self._play_btn)
+        prompt_row.addWidget(self._pause_btn)
+        prompt_row.addWidget(self._stop_btn)
         body_lay.addLayout(prompt_row)
+        self._style_transport("idle")
 
         # Section 1: Transcript & Plan
         tx_wrap = QWidget()
@@ -833,11 +910,7 @@ class FreefallPanel(QWidget):
             f"border-radius: 8px; padding: 0 8px; font-size: 10px; font-weight: 600; color: #D8DDFB; }}"
             f"QPushButton:hover {{ background: {_rgba(ac, 0.28)}; }}"
         )
-        self._run_btn.setStyleSheet(
-            f"QPushButton {{ background-color: {ac}; border: none; border-radius: 9px; "
-            f"padding: 0 14px; color: #FFFFFF; font-size: 12px; font-weight: 600; }}"
-            f"QPushButton:hover {{ background-color: {hov}; }}"
-        )
+        self._style_transport(self._state)
         self._tx_box.setStyleSheet(
             f"background: {_rgba(ac, 0.08)}; border: 1px solid {_rgba(ac, 0.24)}; border-radius: 10px;"
         )
@@ -894,20 +967,112 @@ class FreefallPanel(QWidget):
         self._fade.setEndValue(0.0)
         self._fade.start()
 
-    def _cycle_model(self) -> None:
-        self._model_idx = (self._model_idx + 1) % len(self._MODELS)
-        label, provider = self._MODELS[self._model_idx]
-        self._model_btn.setText(label)
+    @staticmethod
+    def _format_model_label(provider: str) -> str:
+        clean = (provider or "").strip()
+        for label, spec in LiveLogPanel._MODELS:
+            if spec == clean:
+                return label
+        low = clean.lower()
+        if low.startswith("ollama:"):
+            raw = clean.split(":", 1)[1].strip()
+            base = raw.rsplit("/", 1)[-1]
+            return f"{base} (Local)"
+        short = clean.split(":", 1)[-1].removeprefix("gemini-")[:14]
+        return short or "Custom"
+
+    def _select_model(self, provider: str) -> None:
+        self.set_model(provider)
         self.model_changed.emit(provider)
 
+    def _show_model_menu(self) -> None:
+        menu = QMenu(self)
+        ac, _ = _accent_pair(self._accent)
+        menu.setStyleSheet(
+            f"QMenu {{ background: #11141D; border: 1px solid rgba(255,255,255,0.12); padding: 5px; border-radius: 10px; }}"
+            f"QMenu::item {{ padding: 6px 14px; color: #F4F5F8; border-radius: 6px; font-size: 11.5px; }}"
+            f"QMenu::item:selected {{ background: {ac}; }}"
+            f"QMenu::separator {{ height: 1px; background: rgba(255,255,255,0.08); margin: 4px 8px; }}"
+        )
+        for label, spec in self._MODELS:
+            act = QAction(label, menu)
+            act.setCheckable(True)
+            act.setChecked(spec == self._active_provider)
+            act.triggered.connect(lambda _checked=False, sp=spec: self._select_model(sp))
+            menu.addAction(act)
+        local_models = list_ollama_models()
+        if local_models:
+            menu.addSeparator()
+            for name in local_models:
+                spec = f"ollama:{name}"
+                act = QAction(self._format_model_label(spec), menu)
+                act.setCheckable(True)
+                act.setChecked(spec == self._active_provider)
+                act.setToolTip(spec)
+                act.triggered.connect(lambda _checked=False, sp=spec: self._select_model(sp))
+                menu.addAction(act)
+        pos = self._model_btn.mapToGlobal(QPoint(0, self._model_btn.height() + 4))
+        menu.exec(pos)
+
     def set_model(self, provider: str) -> None:
-        for idx, (label, spec) in enumerate(self._MODELS):
-            if spec == provider:
+        self._active_provider = (provider or "").strip() or self._MODELS[0][1]
+        for idx, (_label, spec) in enumerate(self._MODELS):
+            if spec == self._active_provider:
                 self._model_idx = idx
-                self._model_btn.setText(label)
-                return
-        short = provider.split(":", 1)[-1].removeprefix("gemini-")[:12]
-        self._model_btn.setText(short or "Custom")
+                break
+        self._model_btn.setText(f"{self._format_model_label(self._active_provider)} ▾")
+
+    def _on_play_click(self) -> None:
+        if self._state == "paused":
+            self.resume_clicked.emit()
+        else:
+            self._submit_input()
+
+    def _style_transport(self, state: str) -> None:
+        active_run = state in ("thinking", "acting")
+        paused = state == "paused"
+        self._play_btn.setToolTip("Resume paused task" if paused else "Run task")
+
+        # Minimalist green Play
+        play_col = "#4ADE80" if paused else "#22C55E"
+        self._play_btn.setIcon(_make_transport_icon("play", play_col))
+        if paused:
+            self._play_btn.setStyleSheet(
+                "QPushButton { background: rgba(34, 197, 94, 0.16); border: 1px solid rgba(74, 222, 128, 0.55); border-radius: 8px; padding: 0; }"
+                "QPushButton:hover { background: rgba(34, 197, 94, 0.28); border-color: #4ADE80; }"
+            )
+        else:
+            self._play_btn.setStyleSheet(
+                "QPushButton { background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 8px; padding: 0; }"
+                "QPushButton:hover { background: rgba(34, 197, 94, 0.18); border-color: rgba(34, 197, 94, 0.45); }"
+            )
+
+        # Minimalist yellow Pause
+        self._pause_btn.setEnabled(active_run)
+        self._pause_btn.setIcon(_make_transport_icon("pause", "#EAB308" if active_run else "#6B7280"))
+        if active_run:
+            self._pause_btn.setStyleSheet(
+                "QPushButton { background: rgba(234, 179, 8, 0.14); border: 1px solid rgba(234, 179, 8, 0.48); border-radius: 8px; padding: 0; }"
+                "QPushButton:hover { background: rgba(234, 179, 8, 0.28); border-color: #FACC15; }"
+            )
+        else:
+            self._pause_btn.setStyleSheet(
+                "QPushButton { background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.07); border-radius: 8px; padding: 0; }"
+            )
+
+        # Minimalist red Stop
+        hot_stop = active_run or paused or state == "listening"
+        self._stop_btn.setIcon(_make_transport_icon("stop", "#F87171" if hot_stop else "#EF4444"))
+        if hot_stop:
+            self._stop_btn.setStyleSheet(
+                "QPushButton { background: rgba(239, 68, 68, 0.16); border: 1px solid rgba(248, 113, 113, 0.52); border-radius: 8px; padding: 0; }"
+                "QPushButton:hover { background: rgba(239, 68, 68, 0.30); border-color: #F87171; }"
+            )
+        else:
+            self._stop_btn.setStyleSheet(
+                "QPushButton { background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 8px; padding: 0; }"
+                "QPushButton:hover { background: rgba(239, 68, 68, 0.18); border-color: rgba(239, 68, 68, 0.45); }"
+            )
 
     def _submit_input(self) -> None:
         text = self._input.text().strip()
@@ -916,12 +1081,14 @@ class FreefallPanel(QWidget):
             self.task_submitted.emit(text)
 
     def set_state(self, state: str) -> None:
+        self._state = state
         ac, _ = _accent_pair(self._accent)
         styles = {
             "idle": ("rgba(255, 255, 255, 0.06)", "rgba(255, 255, 255, 0.10)", "#9BA3B8", "IDLE"),
             "listening": (_rgba(ac, 0.24), _rgba(ac, 0.42), "#E0E7FF", "LIVE"),
             "thinking": (_rgba(ac, 0.16), _rgba(ac, 0.34), "#C7D2FE", "THINKING"),
             "acting": (_rgba(ac, 0.28), _rgba(ac, 0.50), "#FFFFFF", "ACTING"),
+            "paused": ("rgba(245, 158, 11, 0.22)", "rgba(245, 158, 11, 0.52)", "#FCD34D", "PAUSED"),
         }
         bg, brd, fg, label = styles.get(state, styles["idle"])
         self._state_badge.setText(label)
@@ -929,6 +1096,7 @@ class FreefallPanel(QWidget):
             f"background: {bg}; border: 1px solid {brd}; "
             f"border-radius: 9px; padding: 2px 8px; font-size: 10px; font-weight: 700; color: {fg};"
         )
+        self._style_transport(state)
 
     def set_token_usage(self, usage: dict) -> None:
         total = int(usage.get("total") or 0)
@@ -1239,16 +1407,16 @@ def _format_callout_html(text: str) -> str:
 
 
 class ScreenCalloutCard(QWidget):
-    """Large, dynamic dark-glass visual speech, answer & question card anchored near the active window."""
+    """Sleek dark-glass HUD card for Freefall answers, spoken replies, and follow-up questions."""
 
     replied = Signal(str)
     dismissed = Signal()
 
     _BADGE_MAP = {
-        "answer": "FREEFALL ANSWER",
-        "speech": "FREEFALL SAYS",
-        "question": "FREEFALL ASKS",
-        "working": "FREEFALL WORKING",
+        "answer": "ANSWER",
+        "speech": "FREEFALL",
+        "question": "ASKING",
+        "working": "WORKING",
     }
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -1272,45 +1440,51 @@ class ScreenCalloutCard(QWidget):
         self.setStyleSheet(build_qss(self._accent))
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(6, 6, 6, 6)
+        outer.setContentsMargins(18, 12, 18, 22)
 
         self._card = QFrame()
         self._card.setObjectName("calloutCard")
+        shadow = QGraphicsDropShadowEffect(self._card)
+        shadow.setBlurRadius(28)
+        shadow.setXOffset(0)
+        shadow.setYOffset(10)
+        shadow.setColor(QColor(0, 0, 0, 150))
+        self._card.setGraphicsEffect(shadow)
 
         lay = QVBoxLayout(self._card)
-        lay.setContentsMargins(16, 13, 16, 14)
-        lay.setSpacing(10)
+        lay.setContentsMargins(18, 13, 16, 14)
+        lay.setSpacing(9)
 
         hdr = QHBoxLayout()
         hdr.setSpacing(7)
         self._dot = QLabel("●")
-        self._badge = QLabel("FREEFALL ANSWER")
-        self._badge.setStyleSheet(
-            "font-size: 10px; font-weight: 700; letter-spacing: 0.9px; color: #A5B4FC; border: none; background: transparent;"
-        )
+        self._badge = QLabel("FREEFALL")
 
-        self._pin_btn = QPushButton("📌")
+        self._pin_btn = QPushButton("")
         self._pin_btn.setCheckable(True)
-        self._pin_btn.setToolTip("Pin card on screen")
+        self._pin_btn.setToolTip("Pin on screen")
         self._pin_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._pin_btn.setFixedSize(24, 22)
+        self._pin_btn.setFixedSize(22, 22)
+        self._pin_btn.setIconSize(QSize(13, 13))
         self._pin_btn.toggled.connect(self._on_pin_toggled)
 
-        close_btn = QPushButton("✕")
-        close_btn.setToolTip("Dismiss (Esc)")
-        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        close_btn.setFixedSize(22, 22)
-        close_btn.setStyleSheet(
-            "QPushButton { background: transparent; border: none; color: #8A93AA; font-size: 12px; border-radius: 6px; }"
-            "QPushButton:hover { background: rgba(255,255,255,0.10); color: #F4F5F8; }"
+        self._close_btn = QPushButton("")
+        self._close_btn.setToolTip("Dismiss (Esc)")
+        self._close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._close_btn.setFixedSize(22, 22)
+        self._close_btn.setIconSize(QSize(13, 13))
+        self._close_btn.setIcon(_make_callout_icon("close", "#94A3B8"))
+        self._close_btn.setStyleSheet(
+            "QPushButton { background: transparent; border: none; border-radius: 6px; padding: 0; }"
+            "QPushButton:hover { background: rgba(255,255,255,0.09); }"
         )
-        close_btn.clicked.connect(self.dismiss_callout)
+        self._close_btn.clicked.connect(self.dismiss_callout)
 
         hdr.addWidget(self._dot)
         hdr.addWidget(self._badge)
         hdr.addStretch(1)
         hdr.addWidget(self._pin_btn)
-        hdr.addWidget(close_btn)
+        hdr.addWidget(self._close_btn)
         lay.addLayout(hdr)
 
         self._body = QLabel("")
@@ -1318,28 +1492,34 @@ class ScreenCalloutCard(QWidget):
         self._body.setTextFormat(Qt.TextFormat.RichText)
         self._body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self._body.setStyleSheet(
-            "font-size: 16px; font-weight: 500; color: #F8FAFC; border: none; background: transparent;"
+            "font-size: 14.5px; font-weight: 500; color: #F1F5F9; border: none; background: transparent;"
         )
         lay.addWidget(self._body)
 
         self._footer = QWidget()
         self._footer.setStyleSheet("background: transparent; border: none;")
         flay = QVBoxLayout(self._footer)
-        flay.setContentsMargins(0, 2, 0, 0)
-        flay.setSpacing(8)
+        flay.setContentsMargins(0, 4, 0, 0)
+        flay.setSpacing(7)
 
         self._btn_row = QHBoxLayout()
-        self._btn_row.setSpacing(7)
+        self._btn_row.setSpacing(6)
         flay.addLayout(self._btn_row)
 
         self._reply = QLineEdit()
-        self._reply.setPlaceholderText("Reply or ask a follow-up…")
+        self._reply.setPlaceholderText("Reply or follow up…")
+        self._reply.setFixedHeight(30)
+        self._reply.setStyleSheet(
+            "QLineEdit { background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.09); "
+            "border-radius: 8px; padding: 0 10px; font-size: 12px; color: #F1F5F9; }"
+            "QLineEdit:focus { border-color: rgba(255,255,255,0.24); background: rgba(255,255,255,0.06); }"
+        )
         self._reply.returnPressed.connect(self._on_reply_entered)
         flay.addWidget(self._reply)
         lay.addWidget(self._footer)
 
         outer.addWidget(self._card)
-        self.setFixedWidth(480)
+        self.setFixedWidth(476)
 
         self._type_timer = QTimer(self)
         self._type_timer.setInterval(16)
@@ -1348,6 +1528,10 @@ class ScreenCalloutCard(QWidget):
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
         self._hide_timer.timeout.connect(self._on_auto_hide)
+
+        self._fade_anim = QPropertyAnimation(self, b"windowOpacity", self)
+        self._fade_anim.setDuration(160)
+        self._fade_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
 
         self.set_accent(self._accent)
         self._update_pin_style()
@@ -1361,26 +1545,27 @@ class ScreenCalloutCard(QWidget):
         ac, _ = _accent_pair(accent_hex)
         self.setStyleSheet(build_qss(ac))
         self._card.setStyleSheet(
-            f"#calloutCard {{ background-color: rgba(11, 14, 22, 246); "
-            f"border: 1.5px solid {_rgba(ac, 0.62)}; border-radius: 16px; }}"
+            "#calloutCard { background-color: rgba(14, 17, 25, 246); "
+            "border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 15px; }"
         )
-        self._dot.setStyleSheet(f"color: {ac}; font-size: 10px; border: none; background: transparent;")
+        self._dot.setStyleSheet(f"color: {ac}; font-size: 8px; border: none; background: transparent;")
         self._badge.setStyleSheet(
-            f"font-size: 10px; font-weight: 700; letter-spacing: 0.9px; color: {ac}; border: none; background: transparent;"
+            "font-size: 9.5px; font-weight: 700; letter-spacing: 1.0px; color: #94A3B8; border: none; background: transparent;"
         )
         self._update_pin_style()
 
     def _update_pin_style(self) -> None:
         ac, _ = _accent_pair(self._accent)
         if self._pinned:
+            self._pin_btn.setIcon(_make_callout_icon("pin", ac))
             self._pin_btn.setStyleSheet(
-                f"QPushButton {{ background: {_rgba(ac, 0.25)}; border: 1px solid {_rgba(ac, 0.6)}; "
-                "color: #F8FAFC; font-size: 11px; border-radius: 6px; }"
+                f"QPushButton {{ background: {_rgba(ac, 0.20)}; border: 1px solid {_rgba(ac, 0.45)}; border-radius: 6px; padding: 0; }}"
             )
         else:
+            self._pin_btn.setIcon(_make_callout_icon("pin", "#7C859B"))
             self._pin_btn.setStyleSheet(
-                "QPushButton { background: transparent; border: none; color: #8A93AA; font-size: 11px; border-radius: 6px; }"
-                "QPushButton:hover { background: rgba(255,255,255,0.10); color: #F4F5F8; }"
+                "QPushButton { background: transparent; border: none; border-radius: 6px; padding: 0; }"
+                "QPushButton:hover { background: rgba(255,255,255,0.09); }"
             )
 
     def _on_pin_toggled(self, checked: bool) -> None:
@@ -1423,6 +1608,12 @@ class ScreenCalloutCard(QWidget):
         animate: bool = True,
     ) -> tuple[int, int, tuple[float, float] | None]:
         clean = (text or "").strip()
+        clean = re.sub(
+            r"^(?:done|stopped|stuck|max_turns|timeout)\s+after\s+\d+\s+turn\(s\),\s*\d+\s+command\(s\):\s*",
+            "",
+            clean,
+            flags=re.I,
+        ).strip()
         if not clean:
             return self.x(), self.y(), None
 
@@ -1430,7 +1621,7 @@ class ScreenCalloutCard(QWidget):
         self._hide_timer.stop()
         self._full_text = clean
         self._plain_text = _strip_callout_md(clean)
-        self._badge.setText(self._BADGE_MAP.get(kind, "FREEFALL SAYS"))
+        self._badge.setText(self._BADGE_MAP.get(kind, "FREEFALL"))
 
         is_sticky = bool(sticky if sticky is not None else (kind in ("answer", "question") or clean.endswith("?")))
         self._sticky = is_sticky
@@ -1446,22 +1637,22 @@ class ScreenCalloutCard(QWidget):
 
         opts = [str(o).strip() for o in (options or []) if str(o).strip()]
         if not opts and is_sticky:
-            opts = ["Yes", "No"] if (kind == "question" or clean.endswith("?")) else ["Got it"]
+            opts = ["Yes", "No"] if (kind == "question" or clean.endswith("?")) else ["Dismiss"]
 
-        ac, hov = _accent_pair(self._accent)
+        ac, _hov = _accent_pair(self._accent)
         for idx, opt in enumerate(opts[:4]):
             btn = QPushButton(opt)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setFixedHeight(28)
-            if idx == 0:
+            btn.setFixedHeight(26)
+            if idx == 0 and len(opts) > 1:
                 btn.setStyleSheet(
-                    f"QPushButton {{ background: {ac}; border: none; border-radius: 8px; padding: 0 13px; color: #FFFFFF; font-size: 12px; font-weight: 600; }}"
-                    f"QPushButton:hover {{ background: {hov}; }}"
+                    f"QPushButton {{ background: {_rgba(ac, 0.22)}; border: 1px solid {_rgba(ac, 0.50)}; border-radius: 7px; padding: 0 12px; color: #F8FAFC; font-size: 11.5px; font-weight: 600; }}"
+                    f"QPushButton:hover {{ background: {_rgba(ac, 0.36)}; }}"
                 )
             else:
                 btn.setStyleSheet(
-                    "QPushButton { background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.14); border-radius: 8px; padding: 0 13px; color: #E2E5EF; font-size: 12px; font-weight: 500; }"
-                    "QPushButton:hover { background: rgba(255,255,255,0.16); }"
+                    "QPushButton { background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.12); border-radius: 7px; padding: 0 12px; color: #CBD5E1; font-size: 11.5px; font-weight: 500; }"
+                    "QPushButton:hover { background: rgba(255,255,255,0.12); color: #F8FAFC; }"
                 )
             if opt.lower() in {"got it", "dismiss", "close", "ok"}:
                 btn.clicked.connect(self.dismiss_callout)
@@ -1476,7 +1667,7 @@ class ScreenCalloutCard(QWidget):
         self.adjustSize()
         self._body.setMinimumHeight(self._body.sizeHint().height())
         card_w = self.width()
-        card_h = max(120, self.sizeHint().height())
+        card_h = max(100, self.sizeHint().height())
 
         if anchor_near_window:
             _, _, wrect, fdisp = foreground_window_rect()
@@ -1492,8 +1683,13 @@ class ScreenCalloutCard(QWidget):
         else:
             self.finish_typing()
 
+        self._fade_anim.stop()
+        self.setWindowOpacity(0.0)
         self.show()
         self.raise_()
+        self._fade_anim.setStartValue(0.0)
+        self._fade_anim.setEndValue(1.0)
+        self._fade_anim.start()
         if not self._sticky and not self._pinned and not self._hovered:
             self._hide_timer.start(self._auto_hide_ms())
         return px, py, ptr
@@ -1797,7 +1993,7 @@ class SettingsDialog(QDialog):
         # 2. Models
         p_mod, f_mod, _ = self._page_shell(
             "Models & Budgets",
-            "Select Gemini models for Live mode, click grounding, and multi-step planning.",
+            "Select Gemini or local Ollama models for vision, clicking, and multi-step planning.",
         )
         from .settings import get_gemini_api_key
 
@@ -1833,24 +2029,36 @@ class SettingsDialog(QDialog):
 
         self._model = QComboBox()
         self._model.setEditable(True)
-        for m in ("gemini:gemini-4-hydrogen", "gemini:gemini-3.5-flash-lite", "gemini:gemini-4-neon"):
-            self._model.addItem(m)
-        self._model.setCurrentText(s.provider)
-        f_mod.addRow("Planner model", self._model)
+        f_mod.addRow("Planner / Vision model", self._model)
 
         self._live_model = QComboBox()
         self._live_model.setEditable(True)
         for lm in ("gemini-4-live", "gemini-3.8-live"):
             self._live_model.addItem(lm)
         self._live_model.setCurrentText(s.live_model)
-        f_mod.addRow("Live voice model", self._live_model)
+        f_mod.addRow("Live model (Gemini Live only)", self._live_model)
 
         self._grounder = QComboBox()
         self._grounder.setEditable(True)
-        for g in ("gemini:gemini-3.5-flash-lite", "gemini-computer-use:gemini-3.5-flash-lite", "gemini:gemini-4-hydrogen"):
-            self._grounder.addItem(g)
-        self._grounder.setCurrentText(s.grounder)
         f_mod.addRow("Click grounder", self._grounder)
+
+        ref_row = QHBoxLayout()
+        ref_row.setContentsMargins(0, 0, 0, 0)
+        ref_row.addStretch(1)
+        self._refresh_ollama_btn = QPushButton("↻  Refresh Ollama models")
+        self._refresh_ollama_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._refresh_ollama_btn.setToolTip("Re-query installed models from http://127.0.0.1:11434")
+        self._refresh_ollama_btn.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.10); "
+            "border-radius: 7px; padding: 4px 10px; font-size: 11px; color: #C8CEDD; }"
+            "QPushButton:hover { background: rgba(255,255,255,0.11); color: #FFFFFF; }"
+        )
+        self._refresh_ollama_btn.clicked.connect(self._refresh_ollama_models)
+        ref_row.addWidget(self._refresh_ollama_btn)
+        ref_wrap = QWidget()
+        ref_wrap.setLayout(ref_row)
+        f_mod.addRow("", ref_wrap)
+        self._populate_model_combos(s.provider, s.grounder)
 
         self._max_turns = QSpinBox()
         self._max_turns.setRange(4, 60)
@@ -1918,15 +2126,38 @@ class SettingsDialog(QDialog):
             "Voice & Audio",
             "Configure Gemini Live talkback, speech detection, and audio devices.",
         )
-        self._voice = QCheckBox("Enable agent voice talkback (Gemini Live audio)")
+        self._voice = QCheckBox("Enable agent voice talkback (Local Kokoro TTS / Gemini Live audio)")
         self._voice.setChecked(s.voice_enabled)
+        self._local_chat = QCheckBox("Back-and-forth local voice chat with Ollama (Gemma 4 + Kokoro TTS)")
+        self._local_chat.setChecked(bool(getattr(s, "local_chat_enabled", True)))
         self._silence_gate = QCheckBox("Local mic silence gate (drop silent audio before streaming)")
         self._silence_gate.setChecked(s.mic_silence_gate)
         self._pause_idle_frames = QCheckBox("Pause screen video stream while idle (saves Live video tokens)")
         self._pause_idle_frames.setChecked(s.pause_idle_frames)
         v_aud.insertWidget(2, self._voice)
-        v_aud.insertWidget(3, self._silence_gate)
-        v_aud.insertWidget(4, self._pause_idle_frames)
+        v_aud.insertWidget(3, self._local_chat)
+        v_aud.insertWidget(4, self._silence_gate)
+        v_aud.insertWidget(5, self._pause_idle_frames)
+
+        self._voice_backend = QComboBox()
+        self._voice_backend.addItem("Local Whisper (Fast, no talkback)", "local-whisper")
+        self._voice_backend.addItem("Gemini Live (Voice + talkback)", "gemini-live")
+        self._voice_backend.setCurrentIndex(max(0, self._voice_backend.findData(getattr(s, "voice_backend", "local-whisper"))))
+        f_aud.addRow("Voice listener", self._voice_backend)
+
+        self._stt_model = QComboBox()
+        self._stt_model.setEditable(True)
+        for wm in ("large-v3-turbo", "distil-large-v3", "medium.en", "small.en", "base.en", "tiny.en"):
+            self._stt_model.addItem(wm)
+        self._stt_model.setCurrentText(getattr(s, "stt_model", "large-v3-turbo"))
+        f_aud.addRow("Whisper model", self._stt_model)
+
+        self._tts_voice = QComboBox()
+        self._tts_voice.setEditable(True)
+        for kv in KOKORO_VOICES:
+            self._tts_voice.addItem(kv)
+        self._tts_voice.setCurrentText(getattr(s, "local_tts_voice", "af_heart"))
+        f_aud.addRow("Local TTS voice", self._tts_voice)
 
         self._idle_min = QSpinBox()
         self._idle_min.setRange(0, 120)
@@ -2098,6 +2329,46 @@ class SettingsDialog(QDialog):
         _refresh_mem_ui()
         self._stack.addWidget(p_mem)
 
+    def _populate_model_combos(self, selected_provider: str, selected_grounder: str) -> None:
+        local = [f"ollama:{name}" for name in list_ollama_models()]
+        planner_items = [
+            "gemini:gemini-4-hydrogen",
+            "gemini:gemini-3.5-flash-lite",
+            "gemini:gemini-4-neon",
+            *local,
+        ]
+        grounder_items = [
+            "gemini:gemini-3.5-flash-lite",
+            "gemini-computer-use:gemini-3.5-flash-lite",
+            "gemini:gemini-4-hydrogen",
+            *local,
+        ]
+        sel_p = (selected_provider or "").strip()
+        sel_g = (selected_grounder or "").strip()
+        if sel_p and sel_p not in planner_items:
+            planner_items.append(sel_p)
+        if sel_g and sel_g not in grounder_items:
+            grounder_items.append(sel_g)
+
+        self._model.blockSignals(True)
+        self._model.clear()
+        for item in dict.fromkeys(planner_items):
+            self._model.addItem(item)
+        self._model.setCurrentText(sel_p or planner_items[0])
+        self._model.blockSignals(False)
+
+        self._grounder.blockSignals(True)
+        self._grounder.clear()
+        for item in dict.fromkeys(grounder_items):
+            self._grounder.addItem(item)
+        self._grounder.setCurrentText(sel_g or grounder_items[0])
+        self._grounder.blockSignals(False)
+
+    def _refresh_ollama_models(self) -> None:
+        cur_p = self._model.currentText().strip()
+        cur_g = self._grounder.currentText().strip()
+        self._populate_model_combos(cur_p, cur_g)
+
     def _reset_defaults(self) -> None:
         d = AppSettings()
         self._default_mode.setCurrentIndex(max(0, self._default_mode.findData(d.default_mode)))
@@ -2121,6 +2392,10 @@ class SettingsDialog(QDialog):
         self._fps.setValue(d.fps)
         self._jpeg_q.setValue(d.jpeg_quality)
         self._change_thr.setValue(d.change_threshold)
+        self._voice_backend.setCurrentIndex(max(0, self._voice_backend.findData(d.voice_backend)))
+        self._stt_model.setCurrentText(d.stt_model)
+        self._tts_voice.setCurrentText(d.local_tts_voice)
+        self._local_chat.setChecked(d.local_chat_enabled)
         self._voice.setChecked(d.voice_enabled)
         self._silence_gate.setChecked(d.mic_silence_gate)
         self._pause_idle_frames.setChecked(d.pause_idle_frames)
@@ -2170,6 +2445,10 @@ class SettingsDialog(QDialog):
             fps=float(self._fps.value()),
             jpeg_quality=int(self._jpeg_q.value()),
             change_threshold=float(self._change_thr.value()),
+            voice_backend=str(self._voice_backend.currentData() or "local-whisper"),
+            stt_model=self._stt_model.currentText().strip() or "large-v3-turbo",
+            local_chat_enabled=self._local_chat.isChecked(),
+            local_tts_voice=self._tts_voice.currentText().strip() or "af_heart",
             voice_enabled=self._voice.isChecked(),
             mic_silence_gate=self._silence_gate.isChecked(),
             pause_idle_frames=self._pause_idle_frames.isChecked(),

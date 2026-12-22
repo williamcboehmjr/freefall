@@ -396,6 +396,39 @@ def _activate_running_app(target_lower: str) -> tuple[bool, str, int]:
     return False, "", 0
 
 
+_WEB_URL_RE = re.compile(
+    r"^(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/\S*)?$",
+    re.I,
+)
+_WEB_TLDS = {
+    "com", "org", "net", "io", "ai", "gov", "edu", "co", "app", "dev",
+    "me", "tv", "us", "uk", "ca", "gg", "xyz",
+}
+_BLOCKED_FILE_EXTS = {
+    "exe", "lnk", "py", "pyw", "txt", "md", "json", "toml", "yaml", "yml",
+    "ps1", "bat", "cmd", "sh", "dll", "sys", "msi", "zip", "pdf", "png", "jpg",
+}
+
+
+def _normalize_url_target(raw: str) -> str | None:
+    """Return an https:// or http:// URL when `raw` looks like a web URL or bare domain."""
+    s = str(raw or "").strip().strip('"').strip("'").strip()
+    if not s or " " in s or "\\" in s:
+        return None
+    low = s.lower()
+    if low.startswith(("https://", "http://")):
+        return s
+    if low.startswith("www."):
+        return f"https://{s}"
+    if not _WEB_URL_RE.match(s):
+        return None
+    host = s.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].split(":", 1)[0]
+    tld = host.rsplit(".", 1)[-1].lower() if "." in host else ""
+    if tld in _BLOCKED_FILE_EXTS or tld not in _WEB_TLDS:
+        return None
+    return f"https://{s}"
+
+
 def open_target_with_hwnd(name: str) -> tuple[bool, str, int]:
     """Focus or launch a macOS app, folder, or URL; returns (ok, detail, window_id)."""
     raw = (name or "").strip().strip('"').strip("'")
@@ -403,13 +436,15 @@ def open_target_with_hwnd(name: str) -> tuple[bool, str, int]:
         return False, "empty target", 0
     low = raw.lower()
 
-    # 1. URLs
-    if re.match(r"^https?://", low) or low.startswith("x-apple.systempreferences:"):
+    # 1. URLs (including bare domains like outlook.com or www.example.com)
+    url = _normalize_url_target(raw)
+    if url is not None or low.startswith("x-apple.systempreferences:"):
+        target_url = url if url is not None else raw
         try:
-            subprocess.Popen(["open", raw])
+            subprocess.Popen(["open", target_url])
             time.sleep(0.3)
             wid, _t, _r, _d = foreground_window_rect()
-            return True, f"Opened {raw}", wid
+            return True, f"Opened {target_url}", wid
         except Exception as exc:
             return False, str(exc), 0
 
@@ -478,15 +513,16 @@ def choose_callout_anchor(
 
     mon_l = int(round(disp.x))
     mon_t = int(round(disp.y))
-    mon_r = mon_l + int(round(disp.width_pt))
+    mon_w = int(round(disp.width_pt))
+    mon_r = mon_l + mon_w
     mon_b = mon_t + int(round(disp.height_pt))
 
     def _clamp_x(val: int) -> int:
-        hi = max(mon_l + 12, mon_r - card_w - 12)
-        return max(mon_l + 12, min(int(val), hi))
+        hi = max(mon_l + 16, mon_r - card_w - 16)
+        return max(mon_l + 16, min(int(val), hi))
 
     def _clamp_y(val: int) -> int:
-        hi = max(mon_t + 12, mon_b - card_h - 48)
+        hi = max(mon_t + 16, mon_b - card_h - 54)
         return max(mon_t + 36, min(int(val), hi))
 
     pointer_xy: tuple[float, float] | None = None
@@ -497,23 +533,11 @@ def choose_callout_anchor(
             px = int(round(tx - card_w - 30.0))
         py = int(round(ty - 32.0))
         pointer_xy = (tx, ty)
-    elif window_rect is not None:
-        wl, wt, wr, _wb = window_rect
-        py = _clamp_y(wt + 72)
-        anchor_y = float(max(mon_t + 40, min(wt + 120, mon_b - 60)))
-        if wr + 20 + card_w <= mon_r - 16:
-            px = wr + 20
-            pointer_xy = (float(wr), anchor_y)
-        elif wl - 20 - card_w >= mon_l + 16:
-            px = wl - card_w - 20
-            pointer_xy = (float(wl), anchor_y)
-        else:
-            px = mon_r - card_w - 28
-            py = mon_t + 72
-            pointer_xy = None
     else:
-        px = mon_r - card_w - 28
-        py = mon_t + 72
+        # Predictable bottom-center HUD zone above the Dock (never covers tabs, address bar, or side panel)
+        px = mon_l + (mon_w - card_w) // 2
+        py = mon_b - card_h - 68
+        pointer_xy = None
 
     return _clamp_x(px), _clamp_y(py), pointer_xy
 

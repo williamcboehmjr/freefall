@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -18,6 +19,9 @@ from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 from .brain_client import BrainClientBridge
 from .hotkeys import HotkeyManager
 from .live_engine import LiveSessionEngine
+from .local_chat import LocalGemmaChat
+from .local_stt import LocalWhisperListener
+from .local_tts import LocalTTS
 from .memory import (
     AGENT_DIR,
     compact_memory,
@@ -111,6 +115,12 @@ class FreefallShell(QObject):
         self.caption = CaptionToast()
         self.overlay = ScreenOverlayManager()
         self.live = LiveSessionEngine()
+        self.local_stt = LocalWhisperListener()
+        self.local_tts = LocalTTS(
+            voice=getattr(self.settings, "local_tts_voice", "af_heart"),
+            output_device=self.settings.output_device,
+        )
+        self.local_chat = LocalGemmaChat()
         self.voice = VoiceController(live_model=self.settings.live_model)
         self.runner = FreefallRunner()
         self.hotkeys = HotkeyManager(self.settings.hotkey)
@@ -158,6 +168,11 @@ class FreefallShell(QObject):
         self.panel.apply_section_prefs(self.settings)
         self._position_windows()
         self._wire_signals()
+
+        if getattr(self.settings, "voice_backend", "local-whisper") == "local-whisper":
+            self.local_stt.preload_async(getattr(self.settings, "stt_model", "large-v3-turbo"))
+            if getattr(self.settings, "local_chat_enabled", True) and self.settings.voice_enabled:
+                self.local_tts.preload_async()
 
         mem_st = get_memory_stats()
         total_tok = mem_st["soul"]["tokens_est"] + mem_st["environment"]["tokens_est"] + mem_st["memory"]["tokens_est"]
@@ -215,6 +230,9 @@ class FreefallShell(QObject):
         self.overlay.apply_settings(s)
         self.voice.voice_enabled = s.voice_enabled
         self.voice.live_model = s.live_model
+        self.local_tts.enabled = bool(s.voice_enabled)
+        self.local_tts.set_voice(getattr(s, "local_tts_voice", "af_heart"))
+        self.local_tts.set_output_device(s.output_device)
         self.live.set_voice_enabled(s.voice_enabled)
         self.live.set_audio_devices(s.input_device, s.output_device)
         self.live.set_guardrails(s.live_idle_timeout_min, s.mic_silence_gate)
@@ -248,6 +266,8 @@ class FreefallShell(QObject):
 
         self.panel.task_submitted.connect(self._on_typed_task)
         self.panel.mic_toggled.connect(self._toggle_live)
+        self.panel.pause_clicked.connect(self.runner.pause)
+        self.panel.resume_clicked.connect(self.runner.resume)
         self.panel.stop_clicked.connect(self._on_kill_switch)
         self.panel.settings_clicked.connect(self._open_settings)
         self.panel.hide_to_tray_clicked.connect(self._hide_panel)
@@ -288,6 +308,17 @@ class FreefallShell(QObject):
         self.live.delegate_requested.connect(self._start_runner_task)
         self.live.stop_delegate_requested.connect(self.runner.stop)
         self.live.ui_control_requested.connect(self._on_ui_control)
+
+        # Fast local Whisper STT listener + Kokoro TTS + Gemma 4 local voice chat
+        self.local_stt.live_state_changed.connect(self._on_live_state)
+        self.local_stt.state_changed.connect(self._set_state)
+        self.local_stt.audio_level.connect(self.pill.set_audio_level)
+        self.local_stt.speech_started.connect(self.local_tts.interrupt)
+        self.local_stt.transcript_final.connect(self._on_local_voice_tx)
+        self.local_stt.log_entry.connect(self.panel.append_log)
+        self.local_tts.log_entry.connect(self.panel.append_log)
+        self.local_chat.response_ready.connect(self._on_local_chat_reply)
+        self.local_chat.error.connect(lambda msg: self.panel.append_log("warn", msg))
 
         self.prompt_card.answered.connect(self._on_prompt_answered)
         self.callout.replied.connect(self._on_callout_replied)
@@ -341,6 +372,38 @@ class FreefallShell(QObject):
         self.panel.set_transcript(text)
         if final:
             self.panel.append_log("task", f'You: "{text}"')
+
+    def _on_local_voice_tx(self, text: str) -> None:
+        clean = text.strip()
+        if not clean:
+            return
+        self._status_snapshot["transcript"] = clean
+        self.panel.set_transcript(clean)
+        self.panel.append_log("task", f'You (voice): "{clean}"')
+        if self.settings.instant_commands and self.settings.default_mode != "dry-run":
+            handled, _ = self.live.try_instant(clean, self.settings)
+            if handled:
+                return
+        if getattr(self.settings, "local_chat_enabled", True) and not self.runner.is_running:
+            self._set_state("thinking")
+            self.local_chat.chat_async(clean, model=self.settings.provider)
+            return
+        self._on_typed_task(clean)
+
+    def _on_local_chat_reply(self, reply: str, action: str, ms: float) -> None:
+        clean_reply = (reply or "").strip()
+        clean_action = (action or "").strip()
+        if clean_reply:
+            self.panel.append_log("plan", f'[Gemma {ms:.0f} ms] "{clean_reply}"')
+            self._show_screen_callout(clean_reply, kind="speech", sticky=not bool(self.settings.voice_enabled))
+            if self.settings.voice_enabled:
+                self.local_tts.speak(clean_reply)
+        if clean_action:
+            self._start_runner_task(clean_action)
+        elif self.local_stt.is_listening:
+            self._set_state("listening")
+        else:
+            self._set_state("idle")
 
     def _on_live_agent_tx(self, text: str, _final: bool) -> None:
         self._status_snapshot["agent_text"] = text
@@ -441,7 +504,7 @@ class FreefallShell(QObject):
             anchor_near_window=True,
             animate=True,
         )
-        if ptr is not None:
+        if ptr is not None and target_xy is not None:
             is_sticky = bool(sticky if sticky is not None else (kind in ("answer", "question") or clean.endswith("?")))
             edge_x = float(px + 6) if ptr[0] < px else float(px + self.callout.width() - 6)
             edge_y = float(py + 56)
@@ -501,24 +564,43 @@ class FreefallShell(QObject):
         self.caption.show_message(text, anchor_x=self.pill.x(), anchor_y=self.pill.y() + self.pill.height() + 4)
 
     def _on_hotkey_pressed(self) -> None:
+        use_local = getattr(self.settings, "voice_backend", "local-whisper") == "local-whisper"
         if self.settings.push_to_talk:
-            if not self.live.is_live:
-                self.live.start_live(self.settings)
+            if use_local:
+                if not self.local_stt.is_listening:
+                    self.local_stt.start(self.settings)
+                else:
+                    self.local_stt.set_mic_muted(False)
+                    self._set_state("listening")
             else:
-                self.live.interrupt_audio()
-                self.live.set_mic_muted(False)
-                self._set_state("listening")
+                if not self.live.is_live:
+                    self.live.start_live(self.settings)
+                else:
+                    self.live.interrupt_audio()
+                    self.live.set_mic_muted(False)
+                    self._set_state("listening")
         else:
             self._toggle_live()
 
     def _on_hotkey_released(self) -> None:
-        if self.settings.push_to_talk and self.live.is_live:
-            self.live.set_mic_muted(True)
-            self._set_state("thinking")
+        if self.settings.push_to_talk:
+            if self.local_stt.is_listening:
+                self.local_stt.set_mic_muted(True)
+                self._set_state("thinking")
+            elif self.live.is_live:
+                self.live.set_mic_muted(True)
+                self._set_state("thinking")
 
     def _toggle_live(self) -> None:
+        use_local = getattr(self.settings, "voice_backend", "local-whisper") == "local-whisper"
+        if self.local_stt.is_listening:
+            self.local_stt.stop()
+            return
         if self.live.is_live:
             self.live.stop_live()
+            return
+        if use_local:
+            self.local_stt.start(self.settings)
         else:
             self.live.start_live(self.settings)
 
@@ -605,13 +687,35 @@ class FreefallShell(QObject):
         display_msg = (summary or "").strip()
         if not display_msg and missing:
             display_msg = "Incomplete steps: " + "; ".join(str(m) for m in missing[:3])
-        if display_msg:
-            self._show_screen_callout(
-                display_msg,
-                kind="answer" if complete else "question",
-                options=["Got it"],
-                sticky=True,
+        is_user_stopped = bool(self._killed) or display_msg.lower().startswith(("stopped", "killed"))
+        task_text = (self._status_snapshot.get("transcript", "") or self.panel._tx_lbl.text() or "").strip()
+        is_question_task = (
+            "?" in task_text
+            or "?" in display_msg
+            or bool(
+                re.search(
+                    r"\b(check|report|status|what|which|who|when|where|how\s+much|how\s+many|order|notifications?|find|tell\s+me|quote|verify)\b",
+                    task_text,
+                    re.I,
+                )
             )
+        )
+        if display_msg and not is_user_stopped:
+            if is_question_task:
+                self._show_screen_callout(
+                    display_msg,
+                    kind="answer" if complete else "question",
+                    options=["Got it"],
+                    sticky=True,
+                )
+            elif not complete:
+                short_msg = display_msg if len(display_msg) <= 160 else display_msg[:157].rsplit(" ", 1)[0] + "…"
+                self._show_screen_callout(
+                    short_msg,
+                    kind="question",
+                    options=None,
+                    sticky=False,
+                )
 
         if self.live.is_live:
             self.live.notify_delegate_finished(summary)
@@ -660,6 +764,8 @@ class FreefallShell(QObject):
     def _on_kill_switch(self) -> None:
         self._killed = True
         self._task_queue.clear()
+        self.local_stt.stop()
+        self.local_tts.interrupt()
         self.live.kill()
         self.voice.interrupt_speech()
         self.runner.stop()
@@ -842,6 +948,8 @@ class FreefallShell(QObject):
         self.hotkeys.stop()
         self.runs_watcher.stop()
         self.brain_bridge.stop()
+        self.local_stt.close()
+        self.local_tts.close()
         self.live.close()
         self.voice.interrupt_speech()
         self.overlay.close_all()

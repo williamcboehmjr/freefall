@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import math
 import sys
+import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -156,6 +159,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
         ),
     )
     brain._switch_display_cb = switch_display
+    brain._pause_file = Path(args.pause_file) if getattr(args, "pause_file", "") else None
     brain_ref[0] = brain
 
     tele.event(
@@ -168,6 +172,8 @@ async def _run_cli(args: argparse.Namespace) -> int:
     )
 
     monitor = None
+    mouse_stop = threading.Event()
+    mouse_thread = None
     if not args.no_tap:
         loop = asyncio.get_running_loop()
         # Only hook Esc x2 killswitch — do not abort streaming turns on stray keystrokes!
@@ -176,11 +182,36 @@ async def _run_cli(args: argparse.Namespace) -> int:
             on_user_input=None,
             on_kill=lambda: loop.call_soon_threadsafe(out, "KILL SWITCH: Esc x2, stopping"),
         ).start()
+        if live:
+            def _mouse_watchdog() -> None:
+                start_t = time.monotonic()
+                prev_pos: tuple[float, float] | None = None
+                while not mouse_stop.is_set() and not killswitch.stopped:
+                    time.sleep(0.08)
+                    try:
+                        pos = cursor_position()
+                    except Exception:
+                        continue
+                    now = time.monotonic()
+                    if prev_pos is not None and (now - start_t) > 0.8:
+                        moved = math.hypot(pos[0] - prev_pos[0], pos[1] - prev_pos[1])
+                        since_agent = now - float(getattr(executor, "_last_agent_mouse_t", 0.0))
+                        if moved > 45.0 and since_agent > 0.40:
+                            killswitch.trigger("user took over mouse")
+                            loop.call_soon_threadsafe(out, f"STOPPED: user took over mouse ({moved:.0f}px move)")
+                            return
+                    prev_pos = pos
+
+            mouse_thread = threading.Thread(target=_mouse_watchdog, name="FreefallMouseWatchdog", daemon=True)
+            mouse_thread.start()
 
     try:
         out(f"task: {args.text}")
         result = await brain.run(args.text)
     finally:
+        mouse_stop.set()
+        if mouse_thread is not None:
+            mouse_thread.join(timeout=0.3)
         executor.release_all()
         capturer_box[0].stop()
         if monitor:
@@ -215,6 +246,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--app-response-timeout", type=float, default=0.5)
     p.add_argument("--runs-dir", default=str(RUNS_DIR))
     p.add_argument("--stt-language", default="")
+    p.add_argument("--pause-file", default="")
     p.add_argument("--text", required=True)
     p.add_argument("--live", action="store_true")
     p.add_argument("--dry-run", action="store_true")

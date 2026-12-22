@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import re
+import sys
 import time
 from typing import Any
 
@@ -13,7 +14,7 @@ from PIL import Image
 import freefall.brain.loop as _loop_mod
 from freefall.act.executor import ExecResult, Executor
 from freefall.brain.loop import Brain, RunResult
-from freefall.commands import Command, LineParser, Parsed, quote
+from freefall.commands import POINTER, Command, LineParser, Parsed, quote
 from freefall.live.agent import diff_box
 from freefall.safety.gate import Verdict
 from freefall.server.dispatch import SessionBrain
@@ -24,6 +25,7 @@ from .memory import build_agent_context, record_experience_async
 from .settings import load_settings
 from .verifier import extract_partial_report, extract_screen_answer
 from .win_open import (
+    _normalize_url_target,
     describe_open_windows,
     display_for_hwnd,
     foreground_display,
@@ -34,11 +36,51 @@ from .win_open import (
 _HARD_MAX_TURNS = 36
 _CLICK_TWO_NUMS = re.compile(r"^click\s+(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$|^click\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)$", re.I)
 _CLICK_PARENS = re.compile(r"^click\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)$", re.I)
+_CLICK_BBOX = re.compile(
+    r"^click\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]$"
+    r"|^click\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)$",
+    re.I,
+)
 _OPEN_UNQUOTED = re.compile(r"^open\s+(?![\"'#])(.+)$", re.I)
 _QUERY_TASK_RE = re.compile(
     r"\b(check|report|status|what|which|who|when|where|how\s+much|how\s+many|order|notifications?|find|tell\s+me|quote|verify)\b|\?",
     re.I,
 )
+
+
+def normalize_local_pointer_args(args: dict[str, Any], display: DisplayGeometry | None) -> tuple[dict[str, Any], bool]:
+    """Scale 0..1000 normalized coordinates from local VLMs (MAI-UI / Qwen-VL / Qwen3.5) to display points/pixels."""
+    if display is None:
+        return dict(args), False
+    w = float(getattr(display, "width_pt", 0) or 0)
+    h = float(getattr(display, "height_pt", 0) or 0)
+    if w <= 0 or h <= 0:
+        return dict(args), False
+    max_x = max(0, int(w) - 1)
+    max_y = max(0, int(h) - 1)
+    out = dict(args)
+    changed = False
+    for kx, ky in (("x", "y"), ("x1", "y1"), ("x2", "y2")):
+        if kx not in out or ky not in out:
+            continue
+        try:
+            vx = float(out[kx])
+            vy = float(out[ky])
+        except (TypeError, ValueError):
+            continue
+        if 0.0 <= vx <= 1000.0 and 0.0 <= vy <= 1000.0:
+            nx = max(0, min(max_x, round((vx / 1000.0) * w)))
+            ny = max(0, min(max_y, round((vy / 1000.0) * h)))
+            out[kx] = nx
+            out[ky] = ny
+            changed = changed or (nx != vx or ny != vy)
+        else:
+            cx = max(0, min(max_x, round(vx)))
+            cy = max(0, min(max_y, round(vy)))
+            out[kx] = cx
+            out[ky] = cy
+            changed = changed or (cx != vx or cy != vy)
+    return out, changed
 
 
 def repair_line(line: str) -> tuple[str, bool]:
@@ -50,6 +92,12 @@ def repair_line(line: str) -> tuple[str, bool]:
     # Preserve leading bullet/numbering/backtick gently when matching
     clean = re.sub(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)", "", s).rstrip("`").strip()
     low = clean.lower()
+
+    if m := _CLICK_BBOX.match(clean):
+        vals = [float(g) for g in m.groups() if g is not None]
+        cx = round((vals[0] + vals[2]) / 2.0)
+        cy = round((vals[1] + vals[3]) / 2.0)
+        return f"click {cx} {cy} left", True
 
     if m := _CLICK_PARENS.match(clean):
         return f"click {m.group(1)} {m.group(2)} left", True
@@ -107,6 +155,8 @@ class SmartExecutor(Executor):
     def __init__(self, backend, clock, killswitch=None, live: bool = False, switch_display_cb=None) -> None:
         super().__init__(backend, clock, killswitch, live=live)
         self._switch_display_cb = switch_display_cb
+        self._last_agent_mouse_t: float = 0.0
+        self._last_agent_pos: tuple[float, float] | None = None
 
     async def execute(self, cmd: Command, frame: Frame | None) -> ExecResult:
         if cmd.verb == "open":
@@ -120,7 +170,18 @@ class SmartExecutor(Executor):
             if not ok:
                 res.error = msg
             return res
-        return await super().execute(cmd, frame)
+        is_ptr = cmd.verb in POINTER
+        if is_ptr:
+            self._last_agent_mouse_t = time.monotonic()
+        try:
+            return await super().execute(cmd, frame)
+        finally:
+            if is_ptr:
+                self._last_agent_mouse_t = time.monotonic()
+                px = cmd.args.get("x", cmd.args.get("x1"))
+                py = cmd.args.get("y", cmd.args.get("y1"))
+                if px is not None and py is not None:
+                    self._last_agent_pos = (float(px), float(py))
 
 
 def _frames_similar(jpeg_a: bytes | None, jpeg_b: bytes | None, thresh: float = 0.015) -> bool:
@@ -149,6 +210,26 @@ class SmartBrainMixin:
         self._last_opened_app: str = ""
         self._force_stuck_reason = ""
         self._retried_zero = False
+        self._last_turn_sig: tuple[str, ...] = ()
+        self._turn_repeat_streak = 0
+        self._navigated_url = False
+        if not hasattr(self, "_pause_file"):
+            self._pause_file = None
+
+    async def _wait_if_paused(self) -> None:
+        pf = getattr(self, "_pause_file", None)
+        if pf is None:
+            return
+        paused_logged = False
+        while pf.exists() and not self.killswitch.stopped:
+            if not paused_logged:
+                self.print("PAUSED by user")
+                self._log("paused")
+                paused_logged = True
+            await asyncio.sleep(0.15)
+        if paused_logged and not self.killswitch.stopped:
+            self.print("RESUMED by user")
+            self._log("resumed")
 
     def _is_duplicate_click(self, cmd: Command, frame: Frame) -> bool:
         self._init_smart_state()
@@ -164,6 +245,38 @@ class SmartBrainMixin:
 
     async def _dispatch(self, cmd: Command, timing, frame: Frame, assessment=None, plan=None) -> None:
         self._init_smart_state()
+        await self._wait_if_paused()
+        if self.killswitch.stopped:
+            self._not_run(cmd)
+            if assessment is not None:
+                assessment.cancel()
+            await self.gate.finalize(cmd, Verdict("deny", "stopped"))
+            timing.extra["verdict"] = "deny"
+            timing.extra.setdefault("cmd_id", "stopped")
+            self._finish_timing(timing)
+            return
+        if (
+            not self.cfg.dry_run
+            and not self._releasing
+            and str(getattr(self.provider, "vendor", "")).lower() == "ollama"
+            and cmd.verb in POINTER
+            and frame is not None
+            and frame.display is not None
+        ):
+            raw_coords = {k: cmd.args[k] for k in ("x", "y", "x1", "y1", "x2", "y2") if k in cmd.args}
+            norm_args, norm_changed = normalize_local_pointer_args(cmd.args, frame.display)
+            if norm_changed:
+                cmd.args.update(norm_args)
+                mapped_coords = {k: cmd.args[k] for k in raw_coords}
+                self._log(
+                    "coord_normalized",
+                    verb=cmd.verb,
+                    raw=raw_coords,
+                    mapped=mapped_coords,
+                    display_w=int(frame.display.width_pt),
+                    display_h=int(frame.display.height_pt),
+                )
+
         if not self.cfg.dry_run and not self._releasing and self._is_duplicate_click(cmd, frame):
             x, y = int(cmd.args["x"]), int(cmd.args["y"])
             self._dup_click_streak += 1
@@ -188,8 +301,10 @@ class SmartBrainMixin:
             return
 
         if not self.cfg.dry_run and not self._releasing and cmd.verb == "open":
-            app_low = str(cmd.args.get("text") or "").strip().lower()
-            if app_low and app_low == self._last_opened_app:
+            app_raw = str(cmd.args.get("text") or "").strip()
+            app_low = app_raw.lower()
+            is_url = _normalize_url_target(app_raw) is not None
+            if not is_url and app_low and app_low == self._last_opened_app:
                 self._not_run(cmd)
                 if assessment is not None:
                     assessment.cancel()
@@ -207,15 +322,43 @@ class SmartBrainMixin:
         await super()._dispatch(cmd, timing, frame, assessment, plan)
         if timing.extra.get("verdict") == "allow" and not timing.extra.get("error"):
             if cmd.verb == "open":
-                self._last_opened_app = str(cmd.args.get("text") or "").strip().lower()
+                app_raw = str(cmd.args.get("text") or "").strip()
+                is_open_url = _normalize_url_target(app_raw) is not None
+                self._last_opened_app = "" if is_open_url else app_raw.lower()
                 self._last_click_xy = None
                 self._last_click_jpeg = None
                 self._dup_click_streak = 0
+                if is_open_url:
+                    await asyncio.sleep(1.5)
+                    self._navigated_url = False
+                    self.feedback.append(
+                        'Page navigated. Look at the loaded page now — if the requested website is visibly open, output `done "Opened <site>"` immediately; do NOT click randomly.'
+                    )
             elif cmd.verb == "click" and "x" in cmd.args:
                 self._last_click_xy = (int(cmd.args["x"]), int(cmd.args["y"]))
                 self._last_click_jpeg = frame.jpeg
                 self._dup_click_streak = 0
-            elif cmd.verb in {"double", "drag", "type", "press", "scroll"}:
+            elif cmd.verb == "type":
+                typed = str(cmd.args.get("text") or "").strip()
+                if _normalize_url_target(typed) is not None:
+                    self._navigated_url = True
+                self._last_opened_app = ""
+                self._last_click_xy = None
+                self._last_click_jpeg = None
+                self._dup_click_streak = 0
+            elif cmd.verb == "press":
+                keys_raw = str(cmd.args.get("key") or " ".join(cmd.args.get("keys") or [])).lower()
+                if self._navigated_url and ("return" in keys_raw or "enter" in keys_raw):
+                    await asyncio.sleep(1.5)
+                    self._navigated_url = False
+                    self.feedback.append(
+                        'Page navigated. Look at the loaded page now — if the requested website is visibly open, output `done "Opened <site>"` immediately; do NOT click randomly.'
+                    )
+                self._last_opened_app = ""
+                self._last_click_xy = None
+                self._last_click_jpeg = None
+                self._dup_click_streak = 0
+            elif cmd.verb in {"double", "drag", "scroll"}:
                 self._last_opened_app = ""
                 self._last_click_xy = None
                 self._last_click_jpeg = None
@@ -242,7 +385,8 @@ class SmartBrainMixin:
             return True, summary
         if not _QUERY_TASK_RE.search(task):
             return True, summary
-        info = await asyncio.to_thread(extract_screen_answer, task, cur.jpeg, self.confirmed)
+        prov_spec = f"{getattr(self.provider, 'vendor', '')}:{getattr(self.provider, 'model', '')}".strip(":")
+        info = await asyncio.to_thread(extract_screen_answer, task, cur.jpeg, self.confirmed, prov_spec)
         self._log("answer_check", **info)
         if info.get("answered") and info.get("quoted_answer"):
             quoted = info["quoted_answer"]
@@ -301,6 +445,15 @@ class SmartBrainMixin:
         self.hints.append(
             f'{win_summary}\nIMPORTANT: To switch to or open an app, ALWAYS write `open "Chrome"` (etc.) — never press win or click taskbar icons. Screen capture automatically switches to whichever monitor holds the target app.'
         )
+        if str(getattr(self.provider, "vendor", "")).lower() == "ollama":
+            mod = "cmd" if sys.platform == "darwin" else "ctrl"
+            self.hints.append(
+                "COORDINATES: Always output click/move/double/drag coordinates in normalized 0..1000 space where (0, 0) is top-left and (1000, 1000) is bottom-right of the screenshot. "
+                "Freefall automatically scales 0..1000 to the exact active display resolution (RDP, Chrome Remote Desktop, macOS Retina, or multi-monitor).\n"
+                f'BROWSER & URLS: To open any website, write `open "https://example.com"` directly — never click the address bar. '
+                f'If typing a URL in an existing browser, use `press {mod}+l`, `type "..."`, `press return`, `wait 2000` (never click after {mod}+t or {mod}+l).\n'
+                f'LOCAL MODEL RULE: Once the requested app or website is visibly open on screen, IMMEDIATELY output `done "<what you see>"` on the next turn — never repeat open/{mod}+t/type.'
+            )
 
         # Dynamic initial budget via Gemini Decisions API (floor 16)
         init_budget, complexity = await asyncio.to_thread(estimate_initial_budget, task, first.jpeg)
@@ -342,6 +495,11 @@ class SmartBrainMixin:
                 result.status = "max_turns"
                 break
 
+            if self.killswitch.stopped:
+                result.status = "stopped"
+                result.summary = self.killswitch.reason or "stopped"
+                break
+            await self._wait_if_paused()
             if self.killswitch.stopped:
                 result.status = "stopped"
                 result.summary = self.killswitch.reason or "stopped"
@@ -455,6 +613,34 @@ class SmartBrainMixin:
                 break
 
             await self._settle()
+            # Turn-level loop breaker: catch identical repeated command sequences (e.g. local VLMs looping ctrl+t / type)
+            turn_sig = tuple(
+                str(c).strip().lower()
+                for c in getattr(self, "_turn_actions", [])
+                if not str(c).strip().lower().startswith("wait")
+            )
+            if turn_sig and not self.cfg.dry_run:
+                if turn_sig == self._last_turn_sig:
+                    self._turn_repeat_streak += 1
+                    if self._turn_repeat_streak >= 2:
+                        cur = self.ring.newest()
+                        prov_spec = f"{getattr(self.provider, 'vendor', '')}:{getattr(self.provider, 'model', '')}".strip(":")
+                        if cur is not None:
+                            ans = await asyncio.to_thread(extract_screen_answer, task, cur.jpeg, self.confirmed, prov_spec)
+                            if ans.get("answered") and ans.get("quoted_answer"):
+                                result.status = "done"
+                                result.summary = ans["quoted_answer"]
+                                self._log("loop_resolved_done", turn=turn, summary=result.summary)
+                                break
+                        self.print("loop halted: repeated identical consecutive turn")
+                        self._log("loop_halted", turn=turn, sig=list(turn_sig))
+                        result.status = "stuck"
+                        result.error = "loop breaker stopped repeated identical turn"
+                        break
+                else:
+                    self._last_turn_sig = turn_sig
+                    self._turn_repeat_streak = 1
+
             # Follow the foreground window automatically if an action activated an app on another monitor
             cb = getattr(self, "_switch_display_cb", None)
             if cb is not None and not self.cfg.dry_run:
@@ -470,8 +656,9 @@ class SmartBrainMixin:
         # Never finish with an empty summary
         if result.status != "done" or not (result.summary or "").strip():
             cur = self.ring.newest()
+            prov_spec = f"{getattr(self.provider, 'vendor', '')}:{getattr(self.provider, 'model', '')}".strip(":")
             result.summary = await asyncio.to_thread(
-                extract_partial_report, task, self.confirmed, cur.jpeg if cur else None, result.status
+                extract_partial_report, task, self.confirmed, cur.jpeg if cur else None, result.status, prov_spec
             )
 
         result.turns = turn

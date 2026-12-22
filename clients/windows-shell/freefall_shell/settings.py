@@ -20,6 +20,40 @@ FREEFALL_PYTHON = _MSI_PYTHON if _MSI_PYTHON.is_file() else Path(sys.executable)
 _RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 _RUN_REG_NAME = "FreefallShell"
 
+KOKORO_VOICES: tuple[str, ...] = (
+    "af_heart",
+    "af_bella",
+    "af_sarah",
+    "af_nicole",
+    "am_adam",
+    "am_michael",
+    "bf_emma",
+    "bm_george",
+)
+
+
+def list_ollama_models(base_url: str = "http://127.0.0.1:11434", timeout: float = 1.5) -> list[str]:
+    """Query local Ollama /api/tags and return deduplicated installed model names in order."""
+    import urllib.request
+
+    url = f"{base_url.rstrip('/')}/api/tags"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        models = data.get("models") or []
+        out: list[str] = []
+        seen: set[str] = set()
+        for m in models:
+            if not isinstance(m, dict):
+                continue
+            name = str(m.get("name") or "").strip()
+            if name and name not in seen:
+                seen.add(name)
+                out.append(name)
+        return out
+    except Exception:
+        return []
+
 
 @dataclass
 class AppSettings:
@@ -52,8 +86,12 @@ class AppSettings:
     change_threshold: float = 1.5
 
     # Voice & Audio
+    voice_backend: str = "local-whisper"  # local-whisper | gemini-live
+    stt_model: str = "large-v3-turbo"  # large-v3-turbo | distil-large-v3 | base.en
+    local_chat_enabled: bool = True
+    local_tts_voice: str = "af_heart"
     voice_enabled: bool = True
-    live_silence_ms: int = 300
+    live_silence_ms: int = 450
     mic_silence_gate: bool = True
     pause_idle_frames: bool = True
     live_idle_timeout_min: int = 5
