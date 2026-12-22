@@ -1841,6 +1841,19 @@ class SettingsDialog(QDialog):
         v_aud.insertWidget(3, self._silence_gate)
         v_aud.insertWidget(4, self._pause_idle_frames)
 
+        self._voice_backend = QComboBox()
+        self._voice_backend.addItem("Local Whisper (Fast, no talkback)", "local-whisper")
+        self._voice_backend.addItem("Gemini Live (Voice + talkback)", "gemini-live")
+        self._voice_backend.setCurrentIndex(max(0, self._voice_backend.findData(getattr(s, "voice_backend", "local-whisper"))))
+        f_aud.addRow("Voice listener", self._voice_backend)
+
+        self._stt_model = QComboBox()
+        self._stt_model.setEditable(True)
+        for wm in ("large-v3-turbo", "distil-large-v3", "base.en"):
+            self._stt_model.addItem(wm)
+        self._stt_model.setCurrentText(getattr(s, "stt_model", "large-v3-turbo"))
+        f_aud.addRow("Whisper model", self._stt_model)
+
         self._idle_min = QSpinBox()
         self._idle_min.setRange(0, 120)
         self._idle_min.setSuffix(" min")
@@ -2032,6 +2045,8 @@ class SettingsDialog(QDialog):
         self._fps.setValue(d.fps)
         self._jpeg_q.setValue(d.jpeg_quality)
         self._change_thr.setValue(d.change_threshold)
+        self._voice_backend.setCurrentIndex(max(0, self._voice_backend.findData(d.voice_backend)))
+        self._stt_model.setCurrentText(d.stt_model)
         self._voice.setChecked(d.voice_enabled)
         self._silence_gate.setChecked(d.mic_silence_gate)
         self._pause_idle_frames.setChecked(d.pause_idle_frames)
@@ -2076,6 +2091,8 @@ class SettingsDialog(QDialog):
             fps=float(self._fps.value()),
             jpeg_quality=int(self._jpeg_q.value()),
             change_threshold=float(self._change_thr.value()),
+            voice_backend=str(self._voice_backend.currentData() or "local-whisper"),
+            stt_model=self._stt_model.currentText().strip() or "large-v3-turbo",
             voice_enabled=self._voice.isChecked(),
             mic_silence_gate=self._silence_gate.isChecked(),
             pause_idle_frames=self._pause_idle_frames.isChecked(),

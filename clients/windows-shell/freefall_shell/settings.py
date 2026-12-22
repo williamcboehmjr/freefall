@@ -50,8 +50,10 @@ class AppSettings:
     change_threshold: float = 1.5
 
     # Voice & Audio
-    voice_enabled: bool = True
-    live_silence_ms: int = 300
+    voice_backend: str = "local-whisper"  # local-whisper | gemini-live
+    stt_model: str = "large-v3-turbo"  # large-v3-turbo | distil-large-v3 | base.en
+    voice_enabled: bool = False
+    live_silence_ms: int = 450
     mic_silence_gate: bool = True
     pause_idle_frames: bool = True
     live_idle_timeout_min: int = 5
