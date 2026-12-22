@@ -16,6 +16,7 @@ from PySide6.QtCore import QObject, Signal
 
 from .settings import AppSettings, FREEFALL_PYTHON, RUNS_DIR, get_gemini_api_key, write_freefall_toml
 from .verifier import capture_display_jpeg, decompose_task, verify_completion
+from .win_open import foreground_display
 
 _CMD_RE = re.compile(r"^\[\s*[\d.]+\]\s+cmd\s+(\d+)\.(\d+)\s+(.+)$")
 _TURN_RE = re.compile(r"^\[\s*[\d.]+\]\s+turn\s+(\d+):")
@@ -189,8 +190,20 @@ class FreefallRunner(QObject):
                     return
 
                 time.sleep(0.3)
+                shot_disp = settings.display
                 try:
-                    shot_bytes = capture_display_jpeg(settings.display)
+                    _, _, fg_d = foreground_display()
+                    if fg_d is not None:
+                        from freefall.capture.displays import list_displays
+
+                        for idx_d, d_obj in enumerate(list_displays(), 1):
+                            if d_obj.display_id == fg_d.display_id:
+                                shot_disp = idx_d
+                                break
+                except Exception:
+                    pass
+                try:
+                    shot_bytes = capture_display_jpeg(shot_disp)
                     self.screenshot_updated.emit(shot_bytes)
                 except Exception as exc:
                     self.log_entry.emit("warn", f"Screenshot capture failed: {exc}")
@@ -201,7 +214,7 @@ class FreefallRunner(QObject):
 
                 self.state_changed.emit("thinking")
                 self.log_entry.emit("plan", "Verifying screen state against checklist...")
-                final_check = verify_completion(task, checklist, shot_bytes)
+                final_check = verify_completion(task, checklist, shot_bytes, provider=settings.provider)
                 self.checklist_updated.emit(final_check.get("items", []))
 
                 if final_check.get("complete"):
@@ -209,6 +222,13 @@ class FreefallRunner(QObject):
                     self.log_entry.emit("done", f"Verified complete: {summary}")
                     self.state_changed.emit("idle")
                     self.finished.emit(True, summary, [])
+                    return
+
+                if last_result_line.startswith(("stopped", "stuck")):
+                    clean_msg = last_result_line or "Stopped before completion."
+                    self.log_entry.emit("warn", f"Halted (no auto-retry): {clean_msg}")
+                    self.state_changed.emit("idle")
+                    self.finished.emit(False, clean_msg, final_check.get("missing") or [])
                     return
 
                 missing = final_check.get("missing") or []

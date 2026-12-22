@@ -496,7 +496,7 @@ class FreefallShell(QObject):
             anchor_near_window=True,
             animate=True,
         )
-        if ptr is not None:
+        if ptr is not None and target_xy is not None:
             is_sticky = bool(sticky if sticky is not None else (kind in ("answer", "question") or clean.endswith("?")))
             edge_x = float(px + 6) if ptr[0] < px else float(px + self.callout.width() - 6)
             edge_y = float(py + 56)

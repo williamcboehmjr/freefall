@@ -284,7 +284,8 @@ class SmartBrainMixin:
             return True, summary
         if not _QUERY_TASK_RE.search(task):
             return True, summary
-        info = await asyncio.to_thread(extract_screen_answer, task, cur.jpeg, self.confirmed)
+        prov_spec = f"{getattr(self.provider, 'vendor', '')}:{getattr(self.provider, 'model', '')}".strip(":")
+        info = await asyncio.to_thread(extract_screen_answer, task, cur.jpeg, self.confirmed, prov_spec)
         self._log("answer_check", **info)
         if info.get("answered") and info.get("quoted_answer"):
             quoted = info["quoted_answer"]
@@ -343,6 +344,10 @@ class SmartBrainMixin:
         self.hints.append(
             f'{win_summary}\nIMPORTANT: To switch to or open an app, ALWAYS write `open "Chrome"` (etc.) — never press win or click taskbar icons. Screen capture automatically switches to whichever monitor holds the target app.'
         )
+        if str(getattr(self.provider, "vendor", "")).lower() == "ollama":
+            self.hints.append(
+                'LOCAL MODEL RULE: Once the requested app or website is visibly open on screen, IMMEDIATELY output `done "<what you see>"` on the next turn — never repeat open/ctrl+t/type.'
+            )
 
         # Dynamic initial budget via Gemini Decisions API (floor 16)
         init_budget, complexity = await asyncio.to_thread(estimate_initial_budget, task, first.jpeg)
@@ -511,18 +516,20 @@ class SmartBrainMixin:
             if turn_sig and not self.cfg.dry_run:
                 if turn_sig == self._last_turn_sig:
                     self._turn_repeat_streak += 1
-                    if self._turn_repeat_streak == 2:
-                        self.print("loop warning: repeated identical turn twice")
-                        self._log("loop_warning", turn=turn, sig=list(turn_sig))
-                        self.feedback.append(
-                            "LOOP DETECTED: You repeated the exact same commands twice. Inspect the current screen — "
-                            'if the goal is already visible, call done "..." immediately; otherwise use a different action.'
-                        )
-                    elif self._turn_repeat_streak >= 3:
-                        self.print("loop halted: 3 identical consecutive turns")
+                    if self._turn_repeat_streak >= 2:
+                        cur = self.ring.newest()
+                        prov_spec = f"{getattr(self.provider, 'vendor', '')}:{getattr(self.provider, 'model', '')}".strip(":")
+                        if cur is not None:
+                            ans = await asyncio.to_thread(extract_screen_answer, task, cur.jpeg, self.confirmed, prov_spec)
+                            if ans.get("answered") and ans.get("quoted_answer"):
+                                result.status = "done"
+                                result.summary = ans["quoted_answer"]
+                                self._log("loop_resolved_done", turn=turn, summary=result.summary)
+                                break
+                        self.print("loop halted: repeated identical consecutive turn")
                         self._log("loop_halted", turn=turn, sig=list(turn_sig))
                         result.status = "stuck"
-                        result.error = "loop breaker halted 3 identical consecutive turns"
+                        result.error = "loop breaker stopped repeated identical turn"
                         break
                 else:
                     self._last_turn_sig = turn_sig
@@ -543,8 +550,9 @@ class SmartBrainMixin:
         # Never finish with an empty summary
         if result.status != "done" or not (result.summary or "").strip():
             cur = self.ring.newest()
+            prov_spec = f"{getattr(self.provider, 'vendor', '')}:{getattr(self.provider, 'model', '')}".strip(":")
             result.summary = await asyncio.to_thread(
-                extract_partial_report, task, self.confirmed, cur.jpeg if cur else None, result.status
+                extract_partial_report, task, self.confirmed, cur.jpeg if cur else None, result.status, prov_spec
             )
 
         result.turns = turn

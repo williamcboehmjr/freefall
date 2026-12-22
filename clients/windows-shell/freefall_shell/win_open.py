@@ -229,7 +229,8 @@ def choose_callout_anchor(
 
     mon_l = int(round(disp.x))
     mon_t = int(round(disp.y))
-    mon_r = mon_l + int(round(disp.width_pt))
+    mon_w = int(round(disp.width_pt))
+    mon_r = mon_l + mon_w
     mon_b = mon_t + int(round(disp.height_pt))
 
     def _clamp_x(val: int) -> int:
@@ -248,24 +249,11 @@ def choose_callout_anchor(
             px = int(round(tx - card_w - 30.0))
         py = int(round(ty - 32.0))
         pointer_xy = (tx, ty)
-    elif window_rect is not None:
-        wl, wt, wr, _wb = window_rect
-        py = _clamp_y(wt + 72)
-        anchor_y = float(max(mon_t + 40, min(wt + 120, mon_b - 60)))
-        if wr + 20 + card_w <= mon_r - 16:
-            px = wr + 20
-            pointer_xy = (float(wr), anchor_y)
-        elif wl - 20 - card_w >= mon_l + 16:
-            px = wl - card_w - 20
-            pointer_xy = (float(wl), anchor_y)
-        else:
-            # Maximized/full-width window: dock cleanly near top-right of that monitor
-            px = mon_r - card_w - 28
-            py = mon_t + 72
-            pointer_xy = None
     else:
-        px = mon_r - card_w - 28
-        py = mon_t + 72
+        # Predictable, non-random top-center HUD zone ("Dynamic Island / Spotlight" position)
+        px = mon_l + (mon_w - card_w) // 2
+        py = mon_t + 22
+        pointer_xy = None
 
     return _clamp_x(px), _clamp_y(py), pointer_xy
 

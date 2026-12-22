@@ -48,6 +48,38 @@ def _extract_json(text: str) -> Any:
     return json.loads(cleaned)
 
 
+def _ollama_vision_json(prompt: str, jpeg_bytes: bytes, model: str = "gemma4:12b", timeout: float = 25.0) -> dict[str, Any] | None:
+    """Fallback/local vision JSON evaluator backed by Ollama /api/chat (no Gemini quota)."""
+    raw_model = (model or "gemma4:12b").strip()
+    if raw_model.lower().startswith("ollama:"):
+        raw_model = raw_model.split(":", 1)[1].strip() or "gemma4:12b"
+    elif ":" in raw_model and not raw_model.lower().startswith(("gemma", "qwen", "llama", "minicpm", "mistral", "phi")):
+        raw_model = "gemma4:12b"
+    b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+    payload = {
+        "model": raw_model,
+        "messages": [{"role": "user", "content": prompt, "images": [b64]}],
+        "stream": False,
+        "think": False,
+        "format": "json",
+        "options": {"temperature": 0.1, "num_predict": 480},
+    }
+    try:
+        with httpx.Client(timeout=timeout) as client:
+            resp = client.post("http://127.0.0.1:11434/api/chat", json=payload)
+        if resp.status_code >= 400:
+            return None
+        content = str(((resp.json().get("message") or {}).get("content")) or "").strip()
+        parsed = _extract_json(content)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def _is_local_provider(provider: str) -> bool:
+    return (provider or "").strip().lower().startswith("ollama:")
+
+
 def _post_gemini(payload: dict[str, Any], model: str = VERIFY_MODEL, timeout: float = 35.0) -> str:
     api_key = get_gemini_api_key()
     if not api_key:
@@ -96,7 +128,7 @@ def decompose_task(task: str) -> list[str]:
     return parts[:6] if parts else [task.strip()]
 
 
-def verify_completion(task: str, checklist: list[str], jpeg_bytes: bytes) -> dict[str, Any]:
+def verify_completion(task: str, checklist: list[str], jpeg_bytes: bytes, provider: str = "") -> dict[str, Any]:
     """Inspect a fresh screenshot against the task checklist and report missing steps."""
     b64 = base64.b64encode(jpeg_bytes).decode("ascii")
     steps_block = "\n".join(f"{i+1}. {s}" for i, s in enumerate(checklist))
@@ -136,9 +168,22 @@ def verify_completion(task: str, checklist: list[str], jpeg_bytes: bytes) -> dic
             "thinkingConfig": {"thinkingLevel": "minimal"},
         },
     }
-    try:
-        raw = _post_gemini(payload)
-        data = _extract_json(raw)
+    data: dict[str, Any] | None = None
+    last_err: Exception | None = None
+    if _is_local_provider(provider):
+        data = _ollama_vision_json(prompt, jpeg_bytes, model=provider)
+    else:
+        try:
+            raw = _post_gemini(payload)
+            parsed = _extract_json(raw)
+            if isinstance(parsed, dict):
+                data = parsed
+        except Exception as exc:
+            last_err = exc
+            if "429" in str(exc) or "quota" in str(exc).lower() or "missing" in str(exc).lower():
+                data = _ollama_vision_json(prompt, jpeg_bytes, model="gemma4:12b")
+
+    if data is not None:
         items = data.get("items") or []
         norm_items = [
             {
@@ -166,20 +211,21 @@ def verify_completion(task: str, checklist: list[str], jpeg_bytes: bytes) -> dic
             "missing": missing,
             "next_instruction": next_instr,
         }
-    except Exception as exc:
-        return {
-            "complete": False,
-            "quoted_answer": "",
-            "items": [{"step": s, "done": False, "note": "verification error"} for s in checklist],
-            "missing": [f"Verification check failed ({exc})"],
-            "next_instruction": "",
-        }
+    err_note = f" ({last_err})" if last_err else ""
+    return {
+        "complete": False,
+        "quoted_answer": "",
+        "items": [{"step": s, "done": False, "note": "verification unavailable"} for s in checklist],
+        "missing": [f"Could not verify screen state{err_note}"],
+        "next_instruction": "",
+    }
 
 
 def extract_screen_answer(
     task: str,
     jpeg_bytes: bytes,
     confirmed: list[str] | None = None,
+    provider: str = "",
 ) -> dict[str, Any]:
     """Inspect the live screenshot and quote what the page actually shows for `task`."""
     b64 = base64.b64encode(jpeg_bytes).decode("ascii")
@@ -216,22 +262,34 @@ def extract_screen_answer(
             "thinkingConfig": {"thinkingLevel": "minimal"},
         },
     }
-    try:
-        raw = _post_gemini(payload, timeout=20.0)
-        data = _extract_json(raw)
+    data: dict[str, Any] | None = None
+    last_err: Exception | None = None
+    if _is_local_provider(provider):
+        data = _ollama_vision_json(prompt, jpeg_bytes, model=provider, timeout=20.0)
+    else:
+        try:
+            raw = _post_gemini(payload, timeout=20.0)
+            parsed = _extract_json(raw)
+            if isinstance(parsed, dict):
+                data = parsed
+        except Exception as exc:
+            last_err = exc
+            if "429" in str(exc) or "quota" in str(exc).lower() or "missing" in str(exc).lower():
+                data = _ollama_vision_json(prompt, jpeg_bytes, model="gemma4:12b", timeout=20.0)
+
+    if data is not None:
         return {
             "answered": bool(data.get("answered", False)),
             "quoted_answer": str(data.get("quoted_answer", "")).strip(),
             "reached": str(data.get("reached", "")).strip(),
             "missing": str(data.get("missing", "")).strip(),
         }
-    except Exception as exc:
-        return {
-            "answered": False,
-            "quoted_answer": "",
-            "reached": "unknown screen state",
-            "missing": str(exc)[:120],
-        }
+    return {
+        "answered": False,
+        "quoted_answer": "",
+        "reached": "current screen",
+        "missing": "" if last_err is None else "screen check unavailable",
+    }
 
 
 def extract_partial_report(
@@ -239,15 +297,19 @@ def extract_partial_report(
     confirmed: list[str],
     jpeg_bytes: bytes | None,
     reason: str,
+    provider: str = "",
 ) -> str:
-    """Guarantee a concrete 'I got to X, saw Y, did not reach Z' report when stopping early."""
+    """Guarantee a concrete, clean progress report when stopping early (never raw HTTP errors)."""
     if jpeg_bytes:
-        info = extract_screen_answer(task, jpeg_bytes, confirmed)
+        info = extract_screen_answer(task, jpeg_bytes, confirmed, provider=provider)
         if info.get("answered") and info.get("quoted_answer"):
             return info["quoted_answer"]
         reached = info.get("reached") or "current screen"
         saw = info.get("quoted_answer") or reached
-        missing = info.get("missing") or task
-        return f"I got to {reached}, saw {saw}, did not reach {missing} ({reason})."
-    steps = "; ".join(confirmed[-4:]) or "no confirmed actions"
-    return f"I ran {len(confirmed)} step(s) ({steps}), stopped at {reason}, and did not reach the final answer."
+        missing = info.get("missing") or ""
+        if missing and "http" not in missing.lower():
+            return f"Reached {reached}. Did not confirm: {missing} ({reason})."
+        if saw and saw != "current screen":
+            return f"Stopped ({reason}) while looking at {saw}."
+    steps = "; ".join(confirmed[-3:]) or "no confirmed actions"
+    return f"Stopped ({reason}) after {len(confirmed)} step(s): {steps}."

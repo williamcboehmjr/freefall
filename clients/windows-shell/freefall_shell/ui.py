@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFormLayout,
     QFrame,
+    QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -200,6 +201,30 @@ def _make_transport_icon(kind: str, color_hex: str) -> QIcon:
         p.drawRoundedRect(QRectF(18.5, 6.5, 5.5, 19.0), 2.0, 2.0)
     elif kind == "stop":
         p.drawRoundedRect(QRectF(7.5, 7.5, 17.0, 17.0), 3.0, 3.0)
+    p.end()
+    return QIcon(pix)
+
+
+def _make_callout_icon(kind: str, color_hex: str) -> QIcon:
+    """Minimalist 24x24 vector icon for callout pin / close buttons."""
+    pix = QPixmap(24, 24)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    col = QColor(color_hex)
+    pen = QPen(col, 1.8)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    if kind == "close":
+        p.drawLine(QPointF(7.5, 7.5), QPointF(16.5, 16.5))
+        p.drawLine(QPointF(16.5, 7.5), QPointF(7.5, 16.5))
+    elif kind == "pin":
+        p.drawLine(QPointF(12.0, 14.0), QPointF(12.0, 19.5))
+        p.drawLine(QPointF(8.0, 13.5), QPointF(16.0, 13.5))
+        p.drawLine(QPointF(9.5, 6.0), QPointF(14.5, 6.0))
+        p.drawLine(QPointF(9.5, 6.0), QPointF(8.5, 13.5))
+        p.drawLine(QPointF(14.5, 6.0), QPointF(15.5, 13.5))
     p.end()
     return QIcon(pix)
 
@@ -1282,16 +1307,16 @@ def _format_callout_html(text: str) -> str:
 
 
 class ScreenCalloutCard(QWidget):
-    """Large, dynamic dark-glass visual speech, answer & question card anchored near the active window."""
+    """Sleek dark-glass HUD card for Freefall answers, spoken replies, and follow-up questions."""
 
     replied = Signal(str)
     dismissed = Signal()
 
     _BADGE_MAP = {
-        "answer": "FREEFALL ANSWER",
-        "speech": "FREEFALL SAYS",
-        "question": "FREEFALL ASKS",
-        "working": "FREEFALL WORKING",
+        "answer": "ANSWER",
+        "speech": "FREEFALL",
+        "question": "ASKING",
+        "working": "WORKING",
     }
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -1315,45 +1340,51 @@ class ScreenCalloutCard(QWidget):
         self.setStyleSheet(build_qss(self._accent))
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(6, 6, 6, 6)
+        outer.setContentsMargins(18, 12, 18, 22)
 
         self._card = QFrame()
         self._card.setObjectName("calloutCard")
+        shadow = QGraphicsDropShadowEffect(self._card)
+        shadow.setBlurRadius(28)
+        shadow.setXOffset(0)
+        shadow.setYOffset(10)
+        shadow.setColor(QColor(0, 0, 0, 150))
+        self._card.setGraphicsEffect(shadow)
 
         lay = QVBoxLayout(self._card)
-        lay.setContentsMargins(16, 13, 16, 14)
-        lay.setSpacing(10)
+        lay.setContentsMargins(18, 13, 16, 14)
+        lay.setSpacing(9)
 
         hdr = QHBoxLayout()
         hdr.setSpacing(7)
         self._dot = QLabel("●")
-        self._badge = QLabel("FREEFALL ANSWER")
-        self._badge.setStyleSheet(
-            "font-size: 10px; font-weight: 700; letter-spacing: 0.9px; color: #A5B4FC; border: none; background: transparent;"
-        )
+        self._badge = QLabel("FREEFALL")
 
-        self._pin_btn = QPushButton("📌")
+        self._pin_btn = QPushButton("")
         self._pin_btn.setCheckable(True)
-        self._pin_btn.setToolTip("Pin card on screen")
+        self._pin_btn.setToolTip("Pin on screen")
         self._pin_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._pin_btn.setFixedSize(24, 22)
+        self._pin_btn.setFixedSize(22, 22)
+        self._pin_btn.setIconSize(QSize(13, 13))
         self._pin_btn.toggled.connect(self._on_pin_toggled)
 
-        close_btn = QPushButton("✕")
-        close_btn.setToolTip("Dismiss (Esc)")
-        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        close_btn.setFixedSize(22, 22)
-        close_btn.setStyleSheet(
-            "QPushButton { background: transparent; border: none; color: #8A93AA; font-size: 12px; border-radius: 6px; }"
-            "QPushButton:hover { background: rgba(255,255,255,0.10); color: #F4F5F8; }"
+        self._close_btn = QPushButton("")
+        self._close_btn.setToolTip("Dismiss (Esc)")
+        self._close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._close_btn.setFixedSize(22, 22)
+        self._close_btn.setIconSize(QSize(13, 13))
+        self._close_btn.setIcon(_make_callout_icon("close", "#94A3B8"))
+        self._close_btn.setStyleSheet(
+            "QPushButton { background: transparent; border: none; border-radius: 6px; padding: 0; }"
+            "QPushButton:hover { background: rgba(255,255,255,0.09); }"
         )
-        close_btn.clicked.connect(self.dismiss_callout)
+        self._close_btn.clicked.connect(self.dismiss_callout)
 
         hdr.addWidget(self._dot)
         hdr.addWidget(self._badge)
         hdr.addStretch(1)
         hdr.addWidget(self._pin_btn)
-        hdr.addWidget(close_btn)
+        hdr.addWidget(self._close_btn)
         lay.addLayout(hdr)
 
         self._body = QLabel("")
@@ -1361,28 +1392,34 @@ class ScreenCalloutCard(QWidget):
         self._body.setTextFormat(Qt.TextFormat.RichText)
         self._body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self._body.setStyleSheet(
-            "font-size: 16px; font-weight: 500; color: #F8FAFC; border: none; background: transparent;"
+            "font-size: 14.5px; font-weight: 500; color: #F1F5F9; border: none; background: transparent;"
         )
         lay.addWidget(self._body)
 
         self._footer = QWidget()
         self._footer.setStyleSheet("background: transparent; border: none;")
         flay = QVBoxLayout(self._footer)
-        flay.setContentsMargins(0, 2, 0, 0)
-        flay.setSpacing(8)
+        flay.setContentsMargins(0, 4, 0, 0)
+        flay.setSpacing(7)
 
         self._btn_row = QHBoxLayout()
-        self._btn_row.setSpacing(7)
+        self._btn_row.setSpacing(6)
         flay.addLayout(self._btn_row)
 
         self._reply = QLineEdit()
-        self._reply.setPlaceholderText("Reply or ask a follow-up…")
+        self._reply.setPlaceholderText("Reply or follow up…")
+        self._reply.setFixedHeight(30)
+        self._reply.setStyleSheet(
+            "QLineEdit { background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.09); "
+            "border-radius: 8px; padding: 0 10px; font-size: 12px; color: #F1F5F9; }"
+            "QLineEdit:focus { border-color: rgba(255,255,255,0.24); background: rgba(255,255,255,0.06); }"
+        )
         self._reply.returnPressed.connect(self._on_reply_entered)
         flay.addWidget(self._reply)
         lay.addWidget(self._footer)
 
         outer.addWidget(self._card)
-        self.setFixedWidth(480)
+        self.setFixedWidth(476)
 
         self._type_timer = QTimer(self)
         self._type_timer.setInterval(16)
@@ -1391,6 +1428,10 @@ class ScreenCalloutCard(QWidget):
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
         self._hide_timer.timeout.connect(self._on_auto_hide)
+
+        self._fade_anim = QPropertyAnimation(self, b"windowOpacity", self)
+        self._fade_anim.setDuration(160)
+        self._fade_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
 
         self.set_accent(self._accent)
         self._update_pin_style()
@@ -1404,26 +1445,27 @@ class ScreenCalloutCard(QWidget):
         ac, _ = _accent_pair(accent_hex)
         self.setStyleSheet(build_qss(ac))
         self._card.setStyleSheet(
-            f"#calloutCard {{ background-color: rgba(11, 14, 22, 246); "
-            f"border: 1.5px solid {_rgba(ac, 0.62)}; border-radius: 16px; }}"
+            "#calloutCard { background-color: rgba(14, 17, 25, 246); "
+            "border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 15px; }"
         )
-        self._dot.setStyleSheet(f"color: {ac}; font-size: 10px; border: none; background: transparent;")
+        self._dot.setStyleSheet(f"color: {ac}; font-size: 8px; border: none; background: transparent;")
         self._badge.setStyleSheet(
-            f"font-size: 10px; font-weight: 700; letter-spacing: 0.9px; color: {ac}; border: none; background: transparent;"
+            "font-size: 9.5px; font-weight: 700; letter-spacing: 1.0px; color: #94A3B8; border: none; background: transparent;"
         )
         self._update_pin_style()
 
     def _update_pin_style(self) -> None:
         ac, _ = _accent_pair(self._accent)
         if self._pinned:
+            self._pin_btn.setIcon(_make_callout_icon("pin", ac))
             self._pin_btn.setStyleSheet(
-                f"QPushButton {{ background: {_rgba(ac, 0.25)}; border: 1px solid {_rgba(ac, 0.6)}; "
-                "color: #F8FAFC; font-size: 11px; border-radius: 6px; }"
+                f"QPushButton {{ background: {_rgba(ac, 0.20)}; border: 1px solid {_rgba(ac, 0.45)}; border-radius: 6px; padding: 0; }}"
             )
         else:
+            self._pin_btn.setIcon(_make_callout_icon("pin", "#7C859B"))
             self._pin_btn.setStyleSheet(
-                "QPushButton { background: transparent; border: none; color: #8A93AA; font-size: 11px; border-radius: 6px; }"
-                "QPushButton:hover { background: rgba(255,255,255,0.10); color: #F4F5F8; }"
+                "QPushButton { background: transparent; border: none; border-radius: 6px; padding: 0; }"
+                "QPushButton:hover { background: rgba(255,255,255,0.09); }"
             )
 
     def _on_pin_toggled(self, checked: bool) -> None:
@@ -1466,6 +1508,12 @@ class ScreenCalloutCard(QWidget):
         animate: bool = True,
     ) -> tuple[int, int, tuple[float, float] | None]:
         clean = (text or "").strip()
+        clean = re.sub(
+            r"^(?:done|stopped|stuck|max_turns|timeout)\s+after\s+\d+\s+turn\(s\),\s*\d+\s+command\(s\):\s*",
+            "",
+            clean,
+            flags=re.I,
+        ).strip()
         if not clean:
             return self.x(), self.y(), None
 
@@ -1473,7 +1521,7 @@ class ScreenCalloutCard(QWidget):
         self._hide_timer.stop()
         self._full_text = clean
         self._plain_text = _strip_callout_md(clean)
-        self._badge.setText(self._BADGE_MAP.get(kind, "FREEFALL SAYS"))
+        self._badge.setText(self._BADGE_MAP.get(kind, "FREEFALL"))
 
         is_sticky = bool(sticky if sticky is not None else (kind in ("answer", "question") or clean.endswith("?")))
         self._sticky = is_sticky
@@ -1489,22 +1537,22 @@ class ScreenCalloutCard(QWidget):
 
         opts = [str(o).strip() for o in (options or []) if str(o).strip()]
         if not opts and is_sticky:
-            opts = ["Yes", "No"] if (kind == "question" or clean.endswith("?")) else ["Got it"]
+            opts = ["Yes", "No"] if (kind == "question" or clean.endswith("?")) else ["Dismiss"]
 
-        ac, hov = _accent_pair(self._accent)
+        ac, _hov = _accent_pair(self._accent)
         for idx, opt in enumerate(opts[:4]):
             btn = QPushButton(opt)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setFixedHeight(28)
-            if idx == 0:
+            btn.setFixedHeight(26)
+            if idx == 0 and len(opts) > 1:
                 btn.setStyleSheet(
-                    f"QPushButton {{ background: {ac}; border: none; border-radius: 8px; padding: 0 13px; color: #FFFFFF; font-size: 12px; font-weight: 600; }}"
-                    f"QPushButton:hover {{ background: {hov}; }}"
+                    f"QPushButton {{ background: {_rgba(ac, 0.22)}; border: 1px solid {_rgba(ac, 0.50)}; border-radius: 7px; padding: 0 12px; color: #F8FAFC; font-size: 11.5px; font-weight: 600; }}"
+                    f"QPushButton:hover {{ background: {_rgba(ac, 0.36)}; }}"
                 )
             else:
                 btn.setStyleSheet(
-                    "QPushButton { background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.14); border-radius: 8px; padding: 0 13px; color: #E2E5EF; font-size: 12px; font-weight: 500; }"
-                    "QPushButton:hover { background: rgba(255,255,255,0.16); }"
+                    "QPushButton { background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.12); border-radius: 7px; padding: 0 12px; color: #CBD5E1; font-size: 11.5px; font-weight: 500; }"
+                    "QPushButton:hover { background: rgba(255,255,255,0.12); color: #F8FAFC; }"
                 )
             if opt.lower() in {"got it", "dismiss", "close", "ok"}:
                 btn.clicked.connect(self.dismiss_callout)
@@ -1519,7 +1567,7 @@ class ScreenCalloutCard(QWidget):
         self.adjustSize()
         self._body.setMinimumHeight(self._body.sizeHint().height())
         card_w = self.width()
-        card_h = max(120, self.sizeHint().height())
+        card_h = max(100, self.sizeHint().height())
 
         if anchor_near_window:
             _, _, wrect, fdisp = foreground_window_rect()
@@ -1535,8 +1583,13 @@ class ScreenCalloutCard(QWidget):
         else:
             self.finish_typing()
 
+        self._fade_anim.stop()
+        self.setWindowOpacity(0.0)
         self.show()
         self.raise_()
+        self._fade_anim.setStartValue(0.0)
+        self._fade_anim.setEndValue(1.0)
+        self._fade_anim.start()
         if not self._sticky and not self._pinned and not self._hovered:
             self._hide_timer.start(self._auto_hide_ms())
         return px, py, ptr
