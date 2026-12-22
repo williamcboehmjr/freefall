@@ -45,11 +45,34 @@ def _extract_json_obj(raw: str) -> dict[str, Any]:
     return {"reply": s[:240], "action": ""}
 
 
+_CLOUD_PREFIXES = (
+    "gemini:",
+    "gemini-computer-use:",
+    "openai:",
+    "anthropic:",
+    "deepseek:",
+    "openrouter:",
+    "vercel:",
+    "chatgpt:",
+    "codex:",
+)
+
+
 def _clean_model_name(spec: str) -> str:
     clean = (spec or "").strip()
-    if clean.lower().startswith("ollama:"):
-        return clean.split(":", 1)[1].strip() or "gemma4:12b"
-    if ":" in clean and not clean.lower().startswith(("gemma", "qwen", "llama", "minicpm", "mistral", "phi")):
+    low = clean.lower()
+    if low.startswith("ollama:"):
+        name = clean.split(":", 1)[1].strip()
+        return name or "gemma4:12b"
+    if any(low.startswith(p) for p in _CLOUD_PREFIXES):
+        try:
+            from .settings import list_ollama_models
+
+            avail = list_ollama_models(timeout=1.0)
+            if avail:
+                return avail[0]
+        except Exception:
+            pass
         return "gemma4:12b"
     return clean or "gemma4:12b"
 

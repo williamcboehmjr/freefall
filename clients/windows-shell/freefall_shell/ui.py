@@ -55,7 +55,7 @@ from PySide6.QtWidgets import (
 from freefall.capture.displays import list_displays
 
 from .memory import AGENT_DIR, compact_memory, get_memory_stats, refresh_environment
-from .settings import AppSettings, list_audio_devices
+from .settings import KOKORO_VOICES, AppSettings, list_audio_devices, list_ollama_models
 from .win_open import choose_callout_anchor, foreground_window_rect
 
 ACCENT_PRESETS = (
@@ -631,8 +631,6 @@ class FreefallPanel(QWidget):
         ("Hydrogen", "gemini:gemini-4-hydrogen"),
         ("Flash-Lite", "gemini:gemini-3.5-flash-lite"),
         ("Neon", "gemini:gemini-4-neon"),
-        ("Gemma4 12B (Local)", "ollama:gemma4:12b"),
-        ("Qwen3-VL 8B (Local)", "ollama:qwen3-vl:8b"),
     )
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -683,11 +681,12 @@ class FreefallPanel(QWidget):
         self._tok_badge.hide()
 
         self._model_idx = 0
-        self._model_btn = QPushButton("Hydrogen")
+        self._active_provider = self._MODELS[0][1]
+        self._model_btn = QPushButton("Hydrogen ▾")
         self._model_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._model_btn.setFixedHeight(24)
-        self._model_btn.setToolTip("Switch planner model (Hydrogen / Flash-Lite / Neon)")
-        self._model_btn.clicked.connect(self._cycle_model)
+        self._model_btn.setToolTip("Switch planner / vision model (Gemini or installed Ollama models)")
+        self._model_btn.clicked.connect(self._show_model_menu)
 
         self._stop_btn = QPushButton("Esc×2")
         self._stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -921,20 +920,60 @@ class FreefallPanel(QWidget):
         self._fade.setEndValue(0.0)
         self._fade.start()
 
-    def _cycle_model(self) -> None:
-        self._model_idx = (self._model_idx + 1) % len(self._MODELS)
-        label, provider = self._MODELS[self._model_idx]
-        self._model_btn.setText(label)
+    @staticmethod
+    def _format_model_label(provider: str) -> str:
+        clean = (provider or "").strip()
+        for label, spec in LiveLogPanel._MODELS:
+            if spec == clean:
+                return label
+        low = clean.lower()
+        if low.startswith("ollama:"):
+            raw = clean.split(":", 1)[1].strip()
+            base = raw.rsplit("/", 1)[-1]
+            return f"{base} (Local)"
+        short = clean.split(":", 1)[-1].removeprefix("gemini-")[:14]
+        return short or "Custom"
+
+    def _select_model(self, provider: str) -> None:
+        self.set_model(provider)
         self.model_changed.emit(provider)
 
+    def _show_model_menu(self) -> None:
+        menu = QMenu(self)
+        ac, _ = _accent_pair(self._accent)
+        menu.setStyleSheet(
+            f"QMenu {{ background: #11141D; border: 1px solid rgba(255,255,255,0.12); padding: 5px; border-radius: 10px; }}"
+            f"QMenu::item {{ padding: 6px 14px; color: #F4F5F8; border-radius: 6px; font-size: 11.5px; }}"
+            f"QMenu::item:selected {{ background: {ac}; }}"
+            f"QMenu::separator {{ height: 1px; background: rgba(255,255,255,0.08); margin: 4px 8px; }}"
+        )
+        for label, spec in self._MODELS:
+            act = QAction(label, menu)
+            act.setCheckable(True)
+            act.setChecked(spec == self._active_provider)
+            act.triggered.connect(lambda _checked=False, sp=spec: self._select_model(sp))
+            menu.addAction(act)
+        local_models = list_ollama_models()
+        if local_models:
+            menu.addSeparator()
+            for name in local_models:
+                spec = f"ollama:{name}"
+                act = QAction(self._format_model_label(spec), menu)
+                act.setCheckable(True)
+                act.setChecked(spec == self._active_provider)
+                act.setToolTip(spec)
+                act.triggered.connect(lambda _checked=False, sp=spec: self._select_model(sp))
+                menu.addAction(act)
+        pos = self._model_btn.mapToGlobal(QPoint(0, self._model_btn.height() + 4))
+        menu.exec(pos)
+
     def set_model(self, provider: str) -> None:
-        for idx, (label, spec) in enumerate(self._MODELS):
-            if spec == provider:
+        self._active_provider = (provider or "").strip() or self._MODELS[0][1]
+        for idx, (_label, spec) in enumerate(self._MODELS):
+            if spec == self._active_provider:
                 self._model_idx = idx
-                self._model_btn.setText(label)
-                return
-        short = provider.split(":", 1)[-1].removeprefix("gemini-")[:12]
-        self._model_btn.setText(short or "Custom")
+                break
+        self._model_btn.setText(f"{self._format_model_label(self._active_provider)} ▾")
 
     def _on_play_click(self) -> None:
         if self._state == "paused":
@@ -1885,20 +1924,11 @@ class SettingsDialog(QDialog):
         # 2. Models
         p_mod, f_mod, _ = self._page_shell(
             "Models & Budgets",
-            "Select Gemini models for Live mode, click grounding, and multi-step planning.",
+            "Select Gemini or local Ollama models for vision, clicking, and multi-step planning.",
         )
         self._model = QComboBox()
         self._model.setEditable(True)
-        for m in (
-            "gemini:gemini-4-hydrogen",
-            "gemini:gemini-3.5-flash-lite",
-            "gemini:gemini-4-neon",
-            "ollama:gemma4:12b",
-            "ollama:qwen3-vl:8b",
-        ):
-            self._model.addItem(m)
-        self._model.setCurrentText(s.provider)
-        f_mod.addRow("Planner model", self._model)
+        f_mod.addRow("Planner / Vision model", self._model)
 
         self._live_model = QComboBox()
         self._live_model.setEditable(True)
@@ -1909,16 +1939,25 @@ class SettingsDialog(QDialog):
 
         self._grounder = QComboBox()
         self._grounder.setEditable(True)
-        for g in (
-            "gemini:gemini-3.5-flash-lite",
-            "gemini-computer-use:gemini-3.5-flash-lite",
-            "gemini:gemini-4-hydrogen",
-            "ollama:gemma4:12b",
-            "ollama:qwen3-vl:8b",
-        ):
-            self._grounder.addItem(g)
-        self._grounder.setCurrentText(s.grounder)
         f_mod.addRow("Click grounder", self._grounder)
+
+        ref_row = QHBoxLayout()
+        ref_row.setContentsMargins(0, 0, 0, 0)
+        ref_row.addStretch(1)
+        self._refresh_ollama_btn = QPushButton("↻  Refresh Ollama models")
+        self._refresh_ollama_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._refresh_ollama_btn.setToolTip("Re-query installed models from http://127.0.0.1:11434")
+        self._refresh_ollama_btn.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.10); "
+            "border-radius: 7px; padding: 4px 10px; font-size: 11px; color: #C8CEDD; }"
+            "QPushButton:hover { background: rgba(255,255,255,0.11); color: #FFFFFF; }"
+        )
+        self._refresh_ollama_btn.clicked.connect(self._refresh_ollama_models)
+        ref_row.addWidget(self._refresh_ollama_btn)
+        ref_wrap = QWidget()
+        ref_wrap.setLayout(ref_row)
+        f_mod.addRow("", ref_wrap)
+        self._populate_model_combos(s.provider, s.grounder)
 
         self._max_turns = QSpinBox()
         self._max_turns.setRange(4, 60)
@@ -2007,10 +2046,17 @@ class SettingsDialog(QDialog):
 
         self._stt_model = QComboBox()
         self._stt_model.setEditable(True)
-        for wm in ("large-v3-turbo", "distil-large-v3", "base.en"):
+        for wm in ("large-v3-turbo", "distil-large-v3", "medium.en", "small.en", "base.en", "tiny.en"):
             self._stt_model.addItem(wm)
         self._stt_model.setCurrentText(getattr(s, "stt_model", "large-v3-turbo"))
         f_aud.addRow("Whisper model", self._stt_model)
+
+        self._tts_voice = QComboBox()
+        self._tts_voice.setEditable(True)
+        for kv in KOKORO_VOICES:
+            self._tts_voice.addItem(kv)
+        self._tts_voice.setCurrentText(getattr(s, "local_tts_voice", "af_heart"))
+        f_aud.addRow("Local TTS voice", self._tts_voice)
 
         self._idle_min = QSpinBox()
         self._idle_min.setRange(0, 120)
@@ -2180,6 +2226,46 @@ class SettingsDialog(QDialog):
         _refresh_mem_ui()
         self._stack.addWidget(p_mem)
 
+    def _populate_model_combos(self, selected_provider: str, selected_grounder: str) -> None:
+        local = [f"ollama:{name}" for name in list_ollama_models()]
+        planner_items = [
+            "gemini:gemini-4-hydrogen",
+            "gemini:gemini-3.5-flash-lite",
+            "gemini:gemini-4-neon",
+            *local,
+        ]
+        grounder_items = [
+            "gemini:gemini-3.5-flash-lite",
+            "gemini-computer-use:gemini-3.5-flash-lite",
+            "gemini:gemini-4-hydrogen",
+            *local,
+        ]
+        sel_p = (selected_provider or "").strip()
+        sel_g = (selected_grounder or "").strip()
+        if sel_p and sel_p not in planner_items:
+            planner_items.append(sel_p)
+        if sel_g and sel_g not in grounder_items:
+            grounder_items.append(sel_g)
+
+        self._model.blockSignals(True)
+        self._model.clear()
+        for item in dict.fromkeys(planner_items):
+            self._model.addItem(item)
+        self._model.setCurrentText(sel_p or planner_items[0])
+        self._model.blockSignals(False)
+
+        self._grounder.blockSignals(True)
+        self._grounder.clear()
+        for item in dict.fromkeys(grounder_items):
+            self._grounder.addItem(item)
+        self._grounder.setCurrentText(sel_g or grounder_items[0])
+        self._grounder.blockSignals(False)
+
+    def _refresh_ollama_models(self) -> None:
+        cur_p = self._model.currentText().strip()
+        cur_g = self._grounder.currentText().strip()
+        self._populate_model_combos(cur_p, cur_g)
+
     def _reset_defaults(self) -> None:
         d = AppSettings()
         self._default_mode.setCurrentIndex(max(0, self._default_mode.findData(d.default_mode)))
@@ -2205,6 +2291,7 @@ class SettingsDialog(QDialog):
         self._change_thr.setValue(d.change_threshold)
         self._voice_backend.setCurrentIndex(max(0, self._voice_backend.findData(d.voice_backend)))
         self._stt_model.setCurrentText(d.stt_model)
+        self._tts_voice.setCurrentText(d.local_tts_voice)
         self._local_chat.setChecked(d.local_chat_enabled)
         self._voice.setChecked(d.voice_enabled)
         self._silence_gate.setChecked(d.mic_silence_gate)
@@ -2253,7 +2340,7 @@ class SettingsDialog(QDialog):
             voice_backend=str(self._voice_backend.currentData() or "local-whisper"),
             stt_model=self._stt_model.currentText().strip() or "large-v3-turbo",
             local_chat_enabled=self._local_chat.isChecked(),
-            local_tts_voice=getattr(self._settings, "local_tts_voice", "af_heart"),
+            local_tts_voice=self._tts_voice.currentText().strip() or "af_heart",
             voice_enabled=self._voice.isChecked(),
             mic_silence_gate=self._silence_gate.isChecked(),
             pause_idle_frames=self._pause_idle_frames.isChecked(),

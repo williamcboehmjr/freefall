@@ -48,12 +48,26 @@ def _extract_json(text: str) -> Any:
     return json.loads(cleaned)
 
 
+_CLOUD_VENDOR_PREFIXES = (
+    "gemini:",
+    "gemini-computer-use:",
+    "openai:",
+    "anthropic:",
+    "deepseek:",
+    "openrouter:",
+    "vercel:",
+    "chatgpt:",
+    "codex:",
+)
+
+
 def _ollama_vision_json(prompt: str, jpeg_bytes: bytes, model: str = "gemma4:12b", timeout: float = 25.0) -> dict[str, Any] | None:
     """Fallback/local vision JSON evaluator backed by Ollama /api/chat (no Gemini quota)."""
     raw_model = (model or "gemma4:12b").strip()
-    if raw_model.lower().startswith("ollama:"):
+    low = raw_model.lower()
+    if low.startswith("ollama:"):
         raw_model = raw_model.split(":", 1)[1].strip() or "gemma4:12b"
-    elif ":" in raw_model and not raw_model.lower().startswith(("gemma", "qwen", "llama", "minicpm", "mistral", "phi")):
+    elif any(low.startswith(p) for p in _CLOUD_VENDOR_PREFIXES):
         raw_model = "gemma4:12b"
     b64 = base64.b64encode(jpeg_bytes).decode("ascii")
     payload = {
@@ -304,9 +318,9 @@ def extract_partial_report(
         info = extract_screen_answer(task, jpeg_bytes, confirmed, provider=provider)
         if info.get("answered") and info.get("quoted_answer"):
             return info["quoted_answer"]
-        reached = info.get("reached") or "current screen"
-        saw = info.get("quoted_answer") or reached
-        missing = info.get("missing") or ""
+        reached = (info.get("reached") or "current screen").strip().rstrip(".")
+        saw = (info.get("quoted_answer") or reached).strip().rstrip(".")
+        missing = (info.get("missing") or "").strip().rstrip(".")
         if missing and "http" not in missing.lower():
             return f"Reached {reached}. Did not confirm: {missing} ({reason})."
         if saw and saw != "current screen":

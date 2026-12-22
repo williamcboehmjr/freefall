@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import re
+import sys
 import time
 from typing import Any
 
@@ -24,6 +25,7 @@ from .memory import build_agent_context, record_experience_async
 from .settings import load_settings
 from .verifier import extract_partial_report, extract_screen_answer
 from .win_open import (
+    _normalize_url_target,
     describe_open_windows,
     display_for_hwnd,
     foreground_display,
@@ -34,11 +36,51 @@ from .win_open import (
 _HARD_MAX_TURNS = 36
 _CLICK_TWO_NUMS = re.compile(r"^click\s+(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$|^click\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)$", re.I)
 _CLICK_PARENS = re.compile(r"^click\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)$", re.I)
+_CLICK_BBOX = re.compile(
+    r"^click\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]$"
+    r"|^click\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)$",
+    re.I,
+)
 _OPEN_UNQUOTED = re.compile(r"^open\s+(?![\"'#])(.+)$", re.I)
 _QUERY_TASK_RE = re.compile(
     r"\b(check|report|status|what|which|who|when|where|how\s+much|how\s+many|order|notifications?|find|tell\s+me|quote|verify)\b|\?",
     re.I,
 )
+
+
+def normalize_local_pointer_args(args: dict[str, Any], display: DisplayGeometry | None) -> tuple[dict[str, Any], bool]:
+    """Scale 0..1000 normalized coordinates from local VLMs (MAI-UI / Qwen-VL / Qwen3.5) to display points/pixels."""
+    if display is None:
+        return dict(args), False
+    w = float(getattr(display, "width_pt", 0) or 0)
+    h = float(getattr(display, "height_pt", 0) or 0)
+    if w <= 0 or h <= 0:
+        return dict(args), False
+    max_x = max(0, int(w) - 1)
+    max_y = max(0, int(h) - 1)
+    out = dict(args)
+    changed = False
+    for kx, ky in (("x", "y"), ("x1", "y1"), ("x2", "y2")):
+        if kx not in out or ky not in out:
+            continue
+        try:
+            vx = float(out[kx])
+            vy = float(out[ky])
+        except (TypeError, ValueError):
+            continue
+        if 0.0 <= vx <= 1000.0 and 0.0 <= vy <= 1000.0:
+            nx = max(0, min(max_x, round((vx / 1000.0) * w)))
+            ny = max(0, min(max_y, round((vy / 1000.0) * h)))
+            out[kx] = nx
+            out[ky] = ny
+            changed = changed or (nx != vx or ny != vy)
+        else:
+            cx = max(0, min(max_x, round(vx)))
+            cy = max(0, min(max_y, round(vy)))
+            out[kx] = cx
+            out[ky] = cy
+            changed = changed or (cx != vx or cy != vy)
+    return out, changed
 
 
 def repair_line(line: str) -> tuple[str, bool]:
@@ -50,6 +92,12 @@ def repair_line(line: str) -> tuple[str, bool]:
     # Preserve leading bullet/numbering/backtick gently when matching
     clean = re.sub(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)", "", s).rstrip("`").strip()
     low = clean.lower()
+
+    if m := _CLICK_BBOX.match(clean):
+        vals = [float(g) for g in m.groups() if g is not None]
+        cx = round((vals[0] + vals[2]) / 2.0)
+        cy = round((vals[1] + vals[3]) / 2.0)
+        return f"click {cx} {cy} left", True
 
     if m := _CLICK_PARENS.match(clean):
         return f"click {m.group(1)} {m.group(2)} left", True
@@ -206,6 +254,28 @@ class SmartBrainMixin:
             timing.extra.setdefault("cmd_id", "stopped")
             self._finish_timing(timing)
             return
+        if (
+            not self.cfg.dry_run
+            and not self._releasing
+            and str(getattr(self.provider, "vendor", "")).lower() == "ollama"
+            and cmd.verb in POINTER
+            and frame is not None
+            and frame.display is not None
+        ):
+            raw_coords = {k: cmd.args[k] for k in ("x", "y", "x1", "y1", "x2", "y2") if k in cmd.args}
+            norm_args, norm_changed = normalize_local_pointer_args(cmd.args, frame.display)
+            if norm_changed:
+                cmd.args.update(norm_args)
+                mapped_coords = {k: cmd.args[k] for k in raw_coords}
+                self._log(
+                    "coord_normalized",
+                    verb=cmd.verb,
+                    raw=raw_coords,
+                    mapped=mapped_coords,
+                    display_w=int(frame.display.width_pt),
+                    display_h=int(frame.display.height_pt),
+                )
+
         if not self.cfg.dry_run and not self._releasing and self._is_duplicate_click(cmd, frame):
             x, y = int(cmd.args["x"]), int(cmd.args["y"])
             self._dup_click_streak += 1
@@ -230,8 +300,10 @@ class SmartBrainMixin:
             return
 
         if not self.cfg.dry_run and not self._releasing and cmd.verb == "open":
-            app_low = str(cmd.args.get("text") or "").strip().lower()
-            if app_low and app_low == self._last_opened_app:
+            app_raw = str(cmd.args.get("text") or "").strip()
+            app_low = app_raw.lower()
+            is_url = _normalize_url_target(app_raw) is not None
+            if not is_url and app_low and app_low == self._last_opened_app:
                 self._not_run(cmd)
                 if assessment is not None:
                     assessment.cancel()
@@ -249,7 +321,8 @@ class SmartBrainMixin:
         await super()._dispatch(cmd, timing, frame, assessment)
         if timing.extra.get("verdict") == "allow" and not timing.extra.get("error"):
             if cmd.verb == "open":
-                self._last_opened_app = str(cmd.args.get("text") or "").strip().lower()
+                app_raw = str(cmd.args.get("text") or "").strip()
+                self._last_opened_app = "" if _normalize_url_target(app_raw) is not None else app_raw.lower()
                 self._last_click_xy = None
                 self._last_click_jpeg = None
                 self._dup_click_streak = 0
@@ -345,8 +418,13 @@ class SmartBrainMixin:
             f'{win_summary}\nIMPORTANT: To switch to or open an app, ALWAYS write `open "Chrome"` (etc.) — never press win or click taskbar icons. Screen capture automatically switches to whichever monitor holds the target app.'
         )
         if str(getattr(self.provider, "vendor", "")).lower() == "ollama":
+            mod = "cmd" if sys.platform == "darwin" else "ctrl"
             self.hints.append(
-                'LOCAL MODEL RULE: Once the requested app or website is visibly open on screen, IMMEDIATELY output `done "<what you see>"` on the next turn — never repeat open/ctrl+t/type.'
+                "COORDINATES: Always output click/move/double/drag coordinates in normalized 0..1000 space where (0, 0) is top-left and (1000, 1000) is bottom-right of the screenshot. "
+                "Freefall automatically scales 0..1000 to the exact active display resolution (RDP, Chrome Remote Desktop, macOS Retina, or multi-monitor).\n"
+                f'BROWSER & URLS: To open any website, write `open "https://example.com"` directly — never click the address bar. '
+                f'If typing a URL in an existing browser, use `press {mod}+l`, `type "..."`, `press return`, `wait 2000` (never click after {mod}+t or {mod}+l).\n'
+                f'LOCAL MODEL RULE: Once the requested app or website is visibly open on screen, IMMEDIATELY output `done "<what you see>"` on the next turn — never repeat open/{mod}+t/type.'
             )
 
         # Dynamic initial budget via Gemini Decisions API (floor 16)

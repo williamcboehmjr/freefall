@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 import winreg
 from pathlib import Path
@@ -584,11 +585,69 @@ def _find_start_menu_shortcut(terms: tuple[str, ...]) -> Path | None:
     return None
 
 
+_WEB_URL_RE = re.compile(
+    r"^(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/\S*)?$",
+    re.I,
+)
+_WEB_TLDS = {
+    "com", "org", "net", "io", "ai", "gov", "edu", "co", "app", "dev",
+    "me", "tv", "us", "uk", "ca", "gg", "xyz",
+}
+_BLOCKED_FILE_EXTS = {
+    "exe", "lnk", "py", "pyw", "txt", "md", "json", "toml", "yaml", "yml",
+    "ps1", "bat", "cmd", "sh", "dll", "sys", "msi", "zip", "pdf", "png", "jpg",
+}
+
+
+def _normalize_url_target(raw: str) -> str | None:
+    """Return an https:// or http:// URL when `raw` looks like a web URL or bare domain."""
+    s = str(raw or "").strip().strip('"').strip("'").strip()
+    if not s or " " in s or "\\" in s:
+        return None
+    low = s.lower()
+    if low.startswith(("https://", "http://")):
+        return s
+    if low.startswith("www."):
+        return f"https://{s}"
+    if not _WEB_URL_RE.match(s):
+        return None
+    host = s.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].split(":", 1)[0]
+    tld = host.rsplit(".", 1)[-1].lower() if "." in host else ""
+    if tld in _BLOCKED_FILE_EXTS or tld not in _WEB_TLDS:
+        return None
+    return f"https://{s}"
+
+
 def open_target_with_hwnd(name: str) -> tuple[bool, str, int]:
-    """Focus an existing window or launch a Windows app/folder natively and return (ok, msg, hwnd)."""
+    """Focus an existing window or launch a URL, app, or folder natively and return (ok, msg, hwnd)."""
     raw = str(name or "").strip().strip('"').strip("'").strip()
     if not raw:
         return False, "empty open target", 0
+
+    def _wait_fg_hwnd(target_terms: tuple[str, ...]) -> int:
+        if sys.platform != "win32":
+            return 0
+        for _ in range(8):
+            time.sleep(0.18)
+            _, _, _ = foreground_display()
+            ok2, _, h2 = _focus_existing_window(target_terms)
+            if ok2 and h2:
+                return h2
+        return int(win32gui.GetForegroundWindow() or 0)
+
+    # 0. Direct URL launch (skips clicking browser address bar under RDP / remote / local VLMs)
+    if url := _normalize_url_target(raw):
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", url], close_fds=True)
+            return True, f"opened URL {url}", 0
+        os.startfile(url)
+        hwnd = _wait_fg_hwnd(("chrome", "edge", "firefox", "brave"))
+        return True, f"opened URL {url}", hwnd
+
+    if sys.platform == "darwin":
+        subprocess.Popen(["open", "-a", raw], close_fds=True)
+        return True, f"launched {raw}", 0
+
     low = raw.lower()
     terms = _ALIASES.get(low, (low,))
 
@@ -597,48 +656,39 @@ def open_target_with_hwnd(name: str) -> tuple[bool, str, int]:
     if focused:
         return True, focus_msg, hwnd
 
-    def _wait_fg_hwnd() -> int:
-        for _ in range(8):
-            time.sleep(0.18)
-            _, _, _ = foreground_display()
-            ok2, _, h2 = _focus_existing_window(terms)
-            if ok2 and h2:
-                return h2
-        return int(win32gui.GetForegroundWindow() or 0)
-
     # 2. Well-known user folders or direct filesystem path
     if low in _FOLDER_NAMES:
         folder = Path.home() / low.capitalize()
         if folder.is_dir():
             os.startfile(str(folder))
-            return True, f"opened folder {folder}", _wait_fg_hwnd()
+            return True, f"opened folder {folder}", _wait_fg_hwnd(terms)
     if os.path.exists(raw):
         os.startfile(raw)
-        return True, f"opened {raw}", _wait_fg_hwnd()
+        return True, f"opened {raw}", _wait_fg_hwnd(terms)
 
     # 3. Settings URI
     if low in ("settings", "windows settings", "system settings"):
         os.startfile("ms-settings:")
-        return True, "opened Windows Settings", _wait_fg_hwnd()
+        return True, "opened Windows Settings", _wait_fg_hwnd(terms)
 
     # 4. Registry App Paths
     exe_candidate = _EXE_MAP.get(low, low if low.endswith(".exe") else f"{low}.exe")
     app_exe = _find_app_path_exe(exe_candidate)
     if app_exe:
         subprocess.Popen([app_exe], close_fds=True)
-        return True, f"launched {Path(app_exe).name}", _wait_fg_hwnd()
+        return True, f"launched {Path(app_exe).name}", _wait_fg_hwnd(terms)
 
     # 5. Start Menu shortcut (.lnk)
     lnk = _find_start_menu_shortcut(terms)
     if lnk is not None:
         os.startfile(str(lnk))
-        return True, f"launched {lnk.stem}", _wait_fg_hwnd()
+        return True, f"launched {lnk.stem}", _wait_fg_hwnd(terms)
 
     # 6. PATH lookup
     which_exe = shutil.which(exe_candidate) or shutil.which(low)
     if which_exe:
         subprocess.Popen([which_exe], close_fds=True)
-        return True, f"launched {Path(which_exe).name}", _wait_fg_hwnd()
+        return True, f"launched {Path(which_exe).name}", _wait_fg_hwnd(terms)
 
     return False, f"could not find app or folder '{raw}'", 0
 
