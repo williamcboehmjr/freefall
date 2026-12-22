@@ -48,12 +48,25 @@ _QUERY_TASK_RE = re.compile(
 )
 
 
-def normalize_local_pointer_args(args: dict[str, Any], display: DisplayGeometry | None) -> tuple[dict[str, Any], bool]:
-    """Scale 0..1000 normalized coordinates from local VLMs (MAI-UI / Qwen-VL / Qwen3.5) to display points/pixels."""
-    if display is None:
+def normalize_local_pointer_args(
+    args: dict[str, Any],
+    display: DisplayGeometry | None,
+    frame: Frame | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Scale 0..1000 normalized coordinates from local VLMs (MAI-UI / Qwen-VL / Qwen3.5) to screenshot pixel space.
+
+    Freefall's Executor expects screenshot pixels (`frame.width` x `frame.height`) and applies
+    `Mapping.for_frame(frame)` once to convert to global display points. Scaling to `display.width_pt`
+    would double-scale on Retina/downscaled screenshots.
+    """
+    if frame is not None and getattr(frame, "width", 0) > 0 and getattr(frame, "height", 0) > 0:
+        w = float(frame.width)
+        h = float(frame.height)
+    elif display is not None:
+        w = float(getattr(display, "width_pt", 0) or 0)
+        h = float(getattr(display, "height_pt", 0) or 0)
+    else:
         return dict(args), False
-    w = float(getattr(display, "width_pt", 0) or 0)
-    h = float(getattr(display, "height_pt", 0) or 0)
     if w <= 0 or h <= 0:
         return dict(args), False
     max_x = max(0, int(w) - 1)
@@ -213,6 +226,8 @@ class SmartBrainMixin:
         self._last_turn_sig: tuple[str, ...] = ()
         self._turn_repeat_streak = 0
         self._navigated_url = False
+        self._turn_fg_wid: int = 0
+        self._turn_fg_title: str = ""
         if not hasattr(self, "_pause_file"):
             self._pause_file = None
 
@@ -261,10 +276,9 @@ class SmartBrainMixin:
             and str(getattr(self.provider, "vendor", "")).lower() == "ollama"
             and cmd.verb in POINTER
             and frame is not None
-            and frame.display is not None
         ):
             raw_coords = {k: cmd.args[k] for k in ("x", "y", "x1", "y1", "x2", "y2") if k in cmd.args}
-            norm_args, norm_changed = normalize_local_pointer_args(cmd.args, frame.display)
+            norm_args, norm_changed = normalize_local_pointer_args(cmd.args, frame.display, frame=frame)
             if norm_changed:
                 cmd.args.update(norm_args)
                 mapped_coords = {k: cmd.args[k] for k in raw_coords}
@@ -273,9 +287,45 @@ class SmartBrainMixin:
                     verb=cmd.verb,
                     raw=raw_coords,
                     mapped=mapped_coords,
-                    display_w=int(frame.display.width_pt),
-                    display_h=int(frame.display.height_pt),
+                    shot_w=int(frame.width),
+                    shot_h=int(frame.height),
                 )
+
+        # NOCA observation-bound TOCTOU guard: reject stale clicks if active window changed since frame capture
+        if (
+            not self.cfg.dry_run
+            and not self._releasing
+            and cmd.verb in {"click", "double", "drag"}
+            and frame is not None
+            and getattr(self, "_turn_fg_wid", 0)
+        ):
+            newest = self.ring.newest()
+            if newest is not None and newest.seq > frame.seq + 1:
+                cur_wid, cur_title, _ = foreground_display()
+                if cur_wid and cur_wid != self._turn_fg_wid:
+                    self._not_run(cmd)
+                    if assessment is not None:
+                        assessment.cancel()
+                    await self.gate.finalize(cmd, Verdict("deny", "stale_observation_toctou"))
+                    timing.dispatched_t = self.clock.now()
+                    timing.extra["verdict"] = "deny"
+                    timing.extra["repeat_skipped"] = True
+                    timing.extra.setdefault("cmd_id", "stale_toctou")
+                    self.confirmed.append(f"{cmd.as_written} (blocked: active window changed)")
+                    self.feedback.append(
+                        "Stale click blocked (TOCTOU): active window changed before click fired. Re-observe the current screen first."
+                    )
+                    self._log(
+                        "toctou_blocked",
+                        line=cmd.raw,
+                        frame_seq=frame.seq,
+                        newest_seq=newest.seq,
+                        old_wid=self._turn_fg_wid,
+                        new_wid=cur_wid,
+                        new_title=cur_title[:80],
+                    )
+                    self._finish_timing(timing)
+                    return
 
         if not self.cfg.dry_run and not self._releasing and self._is_duplicate_click(cmd, frame):
             x, y = int(cmd.args["x"]), int(cmd.args["y"])
@@ -366,6 +416,13 @@ class SmartBrainMixin:
 
     async def _turn(self, turn: int) -> tuple[int, bool]:
         self._init_smart_state()
+        try:
+            wid, title, _ = await asyncio.to_thread(foreground_display)
+            self._turn_fg_wid = int(wid or 0)
+            self._turn_fg_title = str(title or "")
+        except Exception:
+            self._turn_fg_wid = 0
+            self._turn_fg_title = ""
         n, stopped = await super()._turn(turn)
         if n == 0 and not stopped and not self.killswitch.stopped and not self._retried_zero:
             self._retried_zero = True
@@ -433,10 +490,12 @@ class SmartBrainMixin:
             await self.ground_target(task, first)
 
         # Inject durable agent harness + multi-monitor inventory + native `open` guidance
+        # Keep local 8B VLM prompts lean (skip full memory/traceback dump so they stay fast & focused)
+        is_ollama = str(getattr(self.provider, "vendor", "")).lower() == "ollama"
         try:
-            mem_on = bool(load_settings().memory_enabled)
+            mem_on = bool(load_settings().memory_enabled) and not is_ollama
         except Exception:
-            mem_on = True
+            mem_on = not is_ollama
         if mem_on:
             harness_ctx = await asyncio.to_thread(build_agent_context, task, 2100)
             if harness_ctx:

@@ -129,6 +129,80 @@ class FreefallRunner(QObject):
         self.log_entry.emit("warn", "Kill switch triggered: stopped Freefall.")
 
     def _run_loop(self, task: str, settings: AppSettings) -> None:
+        if getattr(settings, "hybrid_mode", True):
+            self._run_hybrid_loop(task, settings)
+            return
+        self._run_legacy_loop(task, settings)
+
+    def _run_hybrid_loop(self, task: str, settings: AppSettings) -> None:
+        try:
+            from .noca_hybrid import NocaHybridOrchestrator, StepEvidence, StepSpec
+
+            self.state_changed.emit("thinking")
+            self.log_entry.emit("task", task)
+            toml_path = write_freefall_toml(settings)
+            orch = NocaHybridOrchestrator(runs_dir=RUNS_DIR)
+
+            def _run_computer_step(step: StepSpec, ledger_text: str) -> StepEvidence:
+                instr = str(step.args.get("instruction") or step.title)
+                step_prompt = (f"{ledger_text}\n\n" if ledger_text else "") + (
+                    f"Current step: {instr}\n"
+                    "Complete this step and call `done` once it is visibly complete on screen."
+                )
+                last_line = self._execute_single_cli(step_prompt, toml_path, settings)
+                if self._cancel:
+                    return StepEvidence(step.id, "computer", False, "Stopped by user.", {})
+                if last_line.startswith(("stopped", "stuck")):
+                    return StepEvidence(step.id, "computer", False, last_line, {})
+                try:
+                    shot_disp = settings.display
+                    shot_bytes = capture_display_jpeg(shot_disp)
+                    self.screenshot_updated.emit(shot_bytes)
+                except Exception:
+                    shot_bytes = b""
+                if shot_bytes:
+                    chk = verify_completion(instr, [step.title], shot_bytes, provider=settings.provider)
+                    if chk.get("complete"):
+                        return StepEvidence(step.id, "computer", True, last_line or "Verified complete.", chk)
+                    if not last_line.startswith("done"):
+                        missing = chk.get("missing") or []
+                        return StepEvidence(
+                            step.id,
+                            "computer",
+                            False,
+                            last_line or ("Incomplete: " + "; ".join(missing)),
+                            chk,
+                        )
+                return StepEvidence(
+                    step.id,
+                    "computer",
+                    last_line.startswith("done"),
+                    last_line or "Computer step did not finish.",
+                    {},
+                )
+
+            res = orch.run(
+                task,
+                provider=settings.provider,
+                ollama_base_url=getattr(settings, "ollama_base_url", None),
+                computer_step_fn=_run_computer_step,
+                cancel_fn=lambda: self._cancel,
+                on_log=lambda k, m: self.log_entry.emit(k, m),
+                on_checklist=lambda items: self.checklist_updated.emit(items),
+                on_state=lambda st: self.state_changed.emit(st),
+            )
+            ok = res.status == "succeeded"
+            self.state_changed.emit("idle")
+            self.finished.emit(ok, res.summary, [] if ok else [res.summary])
+        except Exception as exc:
+            self.log_entry.emit("error", f"Hybrid runner error: {exc}")
+            self.state_changed.emit("idle")
+            self.finished.emit(False, f"Error: {exc}", [str(exc)])
+        finally:
+            self._clear_pause_file()
+            self._running = False
+
+    def _run_legacy_loop(self, task: str, settings: AppSettings) -> None:
         try:
             self.state_changed.emit("thinking")
             self.log_entry.emit("task", task)

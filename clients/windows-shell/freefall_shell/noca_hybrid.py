@@ -1,0 +1,845 @@
+"""NOCA x Freefall Hybrid Orchestrator: Planner / Browser / Terminal / Computer / Evidence Assessor.
+
+Absorbs NVIDIA/NOCA's core reliability controls inside deterministic Python code outside the LLM:
+  - Strict step ledger (compact summary passed to downstream steps, never raw tracebacks/dumps)
+  - Role separation: Planner proposes typed steps; profile Controllers execute; Assessor verifies evidence
+  - Observation-bound / deterministic execution profiles:
+      * browser  : Direct URL open + Chrome/Safari AppleScript tab control with URL/title verification
+      * terminal : Safe allowlisted read-only shell/file tools & native app launching (no shell=True)
+      * computer : Freefall's Quartz/AX + vision loop (lean prompt, fixed frame scaling, TOCTOU guard)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+import uuid
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Literal
+from urllib.parse import urlsplit
+
+import httpx
+
+from .settings import RUNS_DIR, get_gemini_api_key, get_ollama_base_url, list_ollama_models
+from .win_open import _normalize_url_target, foreground_display, open_target_with_hwnd
+
+Profile = Literal["browser", "terminal", "computer"]
+
+_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+_PLANNER_MODEL = "gemini-3.5-flash-lite"
+
+_CHROMIUM_APPS = {
+    "chrome": "Google Chrome",
+    "google chrome": "Google Chrome",
+    "chromium": "Google Chrome",
+    "brave": "Brave Browser",
+    "brave browser": "Brave Browser",
+    "arc": "Arc",
+    "edge": "Microsoft Edge",
+    "microsoft edge": "Microsoft Edge",
+}
+
+_SAFARI_ALIASES = {"safari"}
+
+_BLOCKED_PATH_TOKENS = (
+    "mcp_token",
+    ".ssh",
+    ".aws",
+    "keychain",
+    ".env",
+    "id_rsa",
+    "id_ed25519",
+    "credentials",
+    "secret",
+)
+
+_BLOCKED_SHELL_TOKENS = (";", "&&", "||", "|", "`", "$(", ">", "<", "\n", "\r")
+
+_SAFE_COMMANDS = frozenset(
+    {
+        "ls",
+        "pwd",
+        "date",
+        "uname",
+        "sw_vers",
+        "df",
+        "du",
+        "which",
+        "whoami",
+        "hostname",
+        "wc",
+        "head",
+        "tail",
+        "stat",
+        "uptime",
+        "ps",
+        "find",
+    }
+)
+
+_EXTRA_INTENT_RE = re.compile(
+    r"\b(?:and\s+(?:then\s+)?(?:click|type|search|find|read|check|scroll|login|log\s+in|sign\s+in|"
+    r"fill|submit|press|send|reply|download|upload|screenshot|summarize|tell\s+me|what|report|close|"
+    r"minimize|maximize|switch|create|write|copy|paste|select)|then\s+|after\s+that|,\s*(?:and\s+)?(?:click|search|read|type|find|tell|check|scroll))\b",
+    re.I,
+)
+
+
+@dataclass
+class StepSpec:
+    id: int
+    title: str
+    profile: Profile
+    action: str
+    args: dict[str, Any] = field(default_factory=dict)
+    verify: str = ""
+
+
+@dataclass
+class StepEvidence:
+    step_id: int
+    profile: str
+    ok: bool
+    summary: str
+    evidence: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class HybridResult:
+    status: Literal["succeeded", "failed", "stopped"]
+    summary: str
+    steps: list[StepSpec]
+    evidence: list[StepEvidence]
+    duration_s: float
+    log_path: str = ""
+
+
+class CompactStepLedger:
+    """Compact cross-step state ledger (mirrors NOCA's inter-step ledger; <150 tokens)."""
+
+    def __init__(self) -> None:
+        self._entries: list[str] = []
+
+    def add(self, step: StepSpec, ev: StepEvidence) -> None:
+        mark = "OK" if ev.ok else "FAIL"
+        brief = (ev.summary or "").replace("\n", " ").strip()[:180]
+        self._entries.append(f"#{step.id} [{step.profile}:{step.action} {mark}] {brief}")
+
+    def render(self, max_chars: int = 600) -> str:
+        if not self._entries:
+            return ""
+        text = "Completed steps:\n" + "\n".join(self._entries[-6:])
+        return text[:max_chars]
+
+
+def _escape_applescript(val: str) -> str:
+    return str(val or "").replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _run_osascript(script: str, timeout: float = 8.0) -> tuple[bool, str]:
+    try:
+        res = subprocess.run(
+            ["osascript", "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        out = (res.stdout or "").strip()
+        err = (res.stderr or "").strip()
+        return res.returncode == 0, (out if res.returncode == 0 else err or out)
+    except Exception as exc:
+        return False, str(exc)
+
+
+def _extract_host(url: str) -> str:
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+        return host[4:] if host.startswith("www.") else host
+    except Exception:
+        return ""
+
+
+def _resolve_browser_name(raw: str | None) -> str:
+    clean = (raw or "").strip().lower()
+    if clean in _SAFARI_ALIASES:
+        return "Safari"
+    if clean in _CHROMIUM_APPS:
+        return _CHROMIUM_APPS[clean]
+    return "Google Chrome"
+
+
+def _is_path_blocked(path_str: str) -> str | None:
+    low = str(path_str or "").lower()
+    for tok in _BLOCKED_PATH_TOKENS:
+        if tok in low:
+            return f"blocked sensitive path token '{tok}'"
+    return None
+
+
+class BrowserController:
+    """NOCA browser_use profile: deterministic URL navigation & tab inspection."""
+
+    def _active_tab_info_mac(self, browser: str) -> tuple[str, str]:
+        b = _escape_applescript(browser)
+        if browser == "Safari":
+            script = (
+                f'tell application "{b}"\n'
+                '  if (count of windows) is 0 then return ""\n'
+                '  set u to URL of current tab of front window\n'
+                '  set t to name of current tab of front window\n'
+                '  return u & "\t" & t\n'
+                "end tell"
+            )
+        else:
+            script = (
+                f'tell application "{b}"\n'
+                '  if (count of windows) is 0 then return ""\n'
+                '  set u to URL of active tab of front window\n'
+                '  set t to title of active tab of front window\n'
+                '  return u & "\t" & t\n'
+                "end tell"
+            )
+        ok, out = _run_osascript(script, timeout=5.0)
+        if not ok or "\t" not in out:
+            return "", out if ok else ""
+        url, title = out.split("\t", 1)
+        return url.strip(), title.strip()
+
+    def open_url(self, step_id: int, url: str, browser: str = "Google Chrome", wait_s: float = 4.5) -> StepEvidence:
+        norm = _normalize_url_target(url)
+        if norm is None:
+            return StepEvidence(step_id, "browser", False, f"Invalid URL: {url}", {"url": url})
+        target_browser = _resolve_browser_name(browser)
+        want_host = _extract_host(norm)
+
+        if sys.platform != "darwin":
+            ok, msg, hwnd = open_target_with_hwnd(norm)
+            time.sleep(1.5)
+            return StepEvidence(
+                step_id,
+                "browser",
+                bool(ok),
+                f"Opened {norm} ({msg})" if ok else f"Failed to open {norm}: {msg}",
+                {"browser": target_browser, "url": norm, "hwnd": hwnd},
+            )
+
+        b_esc = _escape_applescript(target_browser)
+        u_esc = _escape_applescript(norm)
+        if target_browser == "Safari":
+            script = (
+                f'tell application "{b_esc}"\n'
+                "  activate\n"
+                "  if (count of windows) is 0 then\n"
+                f'    make new document with properties {{URL:"{u_esc}"}}\n'
+                "  else\n"
+                f'    set URL of current tab of front window to "{u_esc}"\n'
+                "  end if\n"
+                "end tell"
+            )
+        else:
+            script = (
+                f'tell application "{b_esc}"\n'
+                "  activate\n"
+                "  if (count of windows) is 0 then\n"
+                f'    make new window\n'
+                f'    set URL of active tab of front window to "{u_esc}"\n'
+                "  else\n"
+                f'    set newTab to make new tab at end of tabs of front window with properties {{URL:"{u_esc}"}}\n'
+                "    set active tab index of front window to (count of tabs of front window)\n"
+                "  end if\n"
+                "end tell"
+            )
+
+        ok, out = _run_osascript(script, timeout=8.0)
+        used_fallback = False
+        if not ok:
+            used_fallback = True
+            try:
+                subprocess.Popen(["open", "-a", target_browser, norm])
+            except Exception:
+                subprocess.Popen(["open", norm])
+
+        deadline = time.time() + max(1.0, wait_s)
+        final_url, final_title, matched = "", "", False
+        while time.time() < deadline:
+            cur_url, cur_title = self._active_tab_info_mac(target_browser)
+            if cur_url:
+                final_url, final_title = cur_url, cur_title
+                cur_host = _extract_host(cur_url)
+                if want_host and (want_host in cur_host or want_host in cur_url.lower() or want_host in cur_title.lower()):
+                    matched = True
+                    # Give page title a brief moment to settle if still blank/URL
+                    if not final_title or final_title == final_url:
+                        time.sleep(0.5)
+                        u2, t2 = self._active_tab_info_mac(target_browser)
+                        if u2:
+                            final_url, final_title = u2, t2
+                    break
+            time.sleep(0.35)
+
+        if not final_url and used_fallback:
+            return StepEvidence(
+                step_id,
+                "browser",
+                False,
+                f"Could not verify {norm} opened in {target_browser} ({out})",
+                {"browser": target_browser, "url": norm, "host_matched": False},
+            )
+        label = f"{final_title} ({final_url})" if final_title else (final_url or norm)
+        ev_ok = matched or (ok and bool(final_url))
+        return StepEvidence(
+            step_id,
+            "browser",
+            ev_ok,
+            f"Opened {label} in {target_browser}",
+            {
+                "browser": target_browser,
+                "requested_url": norm,
+                "url": final_url or norm,
+                "title": final_title,
+                "host_matched": matched,
+                "fallback": used_fallback,
+            },
+        )
+
+    def list_tabs(self, step_id: int, browser: str = "Google Chrome") -> StepEvidence:
+        target_browser = _resolve_browser_name(browser)
+        if sys.platform != "darwin":
+            return StepEvidence(step_id, "browser", False, "Tab listing is only implemented on macOS AppleScript.", {})
+        b_esc = _escape_applescript(target_browser)
+        if target_browser == "Safari":
+            script = (
+                f'tell application "{b_esc}"\n'
+                '  set out to ""\n'
+                "  repeat with wi from 1 to (count of windows)\n"
+                "    repeat with ti from 1 to (count of tabs of window wi)\n"
+                "      set tb to tab ti of window wi\n"
+                '      set out to out & wi & ":" & ti & "\t" & (name of tb) & "\t" & (URL of tb) & "\\n"\n'
+                "    end repeat\n"
+                "  end repeat\n"
+                "  return out\n"
+                "end tell"
+            )
+        else:
+            script = (
+                f'tell application "{b_esc}"\n'
+                '  set out to ""\n'
+                "  repeat with wi from 1 to (count of windows)\n"
+                "    repeat with ti from 1 to (count of tabs of window wi)\n"
+                "      set tb to tab ti of window wi\n"
+                '      set out to out & wi & ":" & ti & "\t" & (title of tb) & "\t" & (URL of tb) & "\\n"\n'
+                "    end repeat\n"
+                "  end repeat\n"
+                "  return out\n"
+                "end tell"
+            )
+        ok, out = _run_osascript(script, timeout=8.0)
+        if not ok:
+            return StepEvidence(step_id, "browser", False, f"Failed to list tabs in {target_browser}: {out}", {})
+        tabs: list[dict[str, str]] = []
+        for line in out.splitlines():
+            parts = line.split("\t", 2)
+            if len(parts) == 3:
+                tabs.append({"ref": parts[0], "title": parts[1], "url": parts[2]})
+        summary = (
+            f"{len(tabs)} tabs in {target_browser}: "
+            + "; ".join(f"{t['title'][:40]} ({_extract_host(t['url'])})" for t in tabs[:6])
+            if tabs
+            else f"No open tabs in {target_browser}."
+        )
+        return StepEvidence(step_id, "browser", True, summary, {"browser": target_browser, "tabs": tabs})
+
+    def switch_tab(self, step_id: int, query: str, browser: str = "Google Chrome") -> StepEvidence:
+        q = (query or "").strip().lower()
+        target_browser = _resolve_browser_name(browser)
+        if sys.platform != "darwin" or not q:
+            return StepEvidence(step_id, "browser", False, f"Cannot switch tab for query '{query}'", {})
+        listed = self.list_tabs(step_id, target_browser)
+        if not listed.ok:
+            return listed
+        tabs = listed.evidence.get("tabs") or []
+        match = next((t for t in tabs if q in t["title"].lower() or q in t["url"].lower()), None)
+        if match is None:
+            return StepEvidence(step_id, "browser", False, f"No tab matching '{query}' in {target_browser}", {"query": query})
+        wi, ti = match["ref"].split(":", 1)
+        b_esc = _escape_applescript(target_browser)
+        if target_browser == "Safari":
+            script = (
+                f'tell application "{b_esc}"\n'
+                "  activate\n"
+                f"  set index of window {int(wi)} to 1\n"
+                f"  set current tab of window 1 to tab {int(ti)} of window 1\n"
+                "end tell"
+            )
+        else:
+            script = (
+                f'tell application "{b_esc}"\n'
+                "  activate\n"
+                f"  set index of window {int(wi)} to 1\n"
+                f"  set active tab index of window 1 to {int(ti)}\n"
+                "end tell"
+            )
+        ok, out = _run_osascript(script, timeout=6.0)
+        if not ok:
+            return StepEvidence(step_id, "browser", False, f"Failed to switch tab: {out}", {})
+        return StepEvidence(
+            step_id,
+            "browser",
+            True,
+            f"Switched to {match['title']} ({match['url']})",
+            {"browser": target_browser, **match},
+        )
+
+    def read_tab(self, step_id: int, browser: str = "Google Chrome", max_chars: int = 2500) -> StepEvidence:
+        target_browser = _resolve_browser_name(browser)
+        if sys.platform != "darwin":
+            return StepEvidence(step_id, "browser", False, "read_tab requires macOS AppleScript", {})
+        url, title = self._active_tab_info_mac(target_browser)
+        if not url and not title:
+            return StepEvidence(step_id, "browser", False, f"No active tab in {target_browser}", {})
+        text = ""
+        b_esc = _escape_applescript(target_browser)
+        if target_browser != "Safari":
+            js_script = (
+                f'tell application "{b_esc}" to execute active tab of front window '
+                'javascript "document.body ? document.body.innerText.slice(0, 2500) : \'\'"'
+            )
+            ok, out = _run_osascript(js_script, timeout=5.0)
+            if ok:
+                text = out[:max_chars]
+        summary = f"Active tab: {title} ({url})" + (f" — {text[:180].replace(chr(10), ' ')}" if text else "")
+        return StepEvidence(
+            step_id,
+            "browser",
+            True,
+            summary,
+            {"browser": target_browser, "url": url, "title": title, "text_excerpt": text},
+        )
+
+
+class TerminalController:
+    """NOCA terminal_use profile: deterministic allowlisted read-only commands & app/file helpers."""
+
+    def open_app(self, step_id: int, name: str) -> StepEvidence:
+        target = str(name or "").strip()
+        if not target:
+            return StepEvidence(step_id, "terminal", False, "Empty app name", {})
+        ok, detail, wid = open_target_with_hwnd(target)
+        fg_wid, fg_title, _ = foreground_display()
+        return StepEvidence(
+            step_id,
+            "terminal",
+            bool(ok),
+            detail if ok else f"Failed to open '{target}': {detail}",
+            {"target": target, "window_id": wid or fg_wid, "foreground": fg_title},
+        )
+
+    def list_dir(self, step_id: int, path: str) -> StepEvidence:
+        blocked = _is_path_blocked(path)
+        if blocked:
+            return StepEvidence(step_id, "terminal", False, f"Denied: {blocked}", {"path": path})
+        p = Path(path or ".").expanduser()
+        if not p.exists() or not p.is_dir():
+            return StepEvidence(step_id, "terminal", False, f"Directory not found: {p}", {"path": str(p)})
+        try:
+            entries = sorted(e.name + ("/" if e.is_dir() else "") for e in p.iterdir())
+            return StepEvidence(
+                step_id,
+                "terminal",
+                True,
+                f"{len(entries)} items in {p}: {', '.join(entries[:20])}",
+                {"path": str(p), "count": len(entries), "entries": entries[:50]},
+            )
+        except Exception as exc:
+            return StepEvidence(step_id, "terminal", False, f"list_dir error: {exc}", {"path": str(p)})
+
+    def read_file(self, step_id: int, path: str, max_chars: int = 4000) -> StepEvidence:
+        blocked = _is_path_blocked(path)
+        if blocked:
+            return StepEvidence(step_id, "terminal", False, f"Denied: {blocked}", {"path": path})
+        p = Path(path or "").expanduser()
+        if not p.exists() or not p.is_file():
+            return StepEvidence(step_id, "terminal", False, f"File not found: {p}", {"path": str(p)})
+        try:
+            content = p.read_text(encoding="utf-8", errors="replace")[:max_chars]
+            return StepEvidence(
+                step_id,
+                "terminal",
+                True,
+                f"Read {len(content)} chars from {p.name}",
+                {"path": str(p), "content": content},
+            )
+        except Exception as exc:
+            return StepEvidence(step_id, "terminal", False, f"read_file error: {exc}", {"path": str(p)})
+
+    def run_safe_cmd(self, step_id: int, cmd: str, timeout: float = 10.0) -> StepEvidence:
+        raw = str(cmd or "").strip()
+        if not raw:
+            return StepEvidence(step_id, "terminal", False, "Empty command", {})
+        for tok in _BLOCKED_SHELL_TOKENS:
+            if tok in raw:
+                return StepEvidence(step_id, "terminal", False, f"Denied shell operator '{tok.strip()}'", {"cmd": raw})
+        blocked = _is_path_blocked(raw)
+        if blocked:
+            return StepEvidence(step_id, "terminal", False, f"Denied: {blocked}", {"cmd": raw})
+        try:
+            argv = shlex.split(raw)
+        except ValueError as exc:
+            return StepEvidence(step_id, "terminal", False, f"Malformed command: {exc}", {"cmd": raw})
+        if not argv or argv[0] not in _SAFE_COMMANDS:
+            exe = argv[0] if argv else ""
+            return StepEvidence(
+                step_id,
+                "terminal",
+                False,
+                f"Denied command '{exe}' (not in read-only allowlist)",
+                {"cmd": raw},
+            )
+        try:
+            res = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, shell=False)
+            out = (res.stdout or "").strip()
+            err = (res.stderr or "").strip()
+            ok = res.returncode == 0
+            excerpt = (out or err)[:300].replace("\n", " ")
+            return StepEvidence(
+                step_id,
+                "terminal",
+                ok,
+                f"`{argv[0]}` exit={res.returncode}: {excerpt}",
+                {"cmd": raw, "returncode": res.returncode, "stdout": out[:4000], "stderr": err[:1000]},
+            )
+        except Exception as exc:
+            return StepEvidence(step_id, "terminal", False, f"Command error: {exc}", {"cmd": raw})
+
+
+_BROWSER_OPEN_URL_RE = re.compile(
+    r"^\s*(?:please\s+)?"
+    r"(?:(?:open(?:\s+up)?|launch|focus|switch\s+to|go\s+to|use)\s+"
+    r"(?P<b1>google\s+chrome|chrome|safari|brave(?:\s+browser)?|arc|microsoft\s+edge|edge)\s+"
+    r"(?:and\s+)?(?:go\s+to|navigate\s+to|open|visit|load)\s+"
+    r"|(?P<v2>open(?:\s+up)?|go\s+to|navigate\s+to|visit|load)\s+)"
+    r"(?P<url>https?://\S+|www\.\S+|[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/\S*)?)"
+    r"(?:\s+(?:in|on|with|using)\s+(?P<b2>google\s+chrome|chrome|safari|brave(?:\s+browser)?|arc|microsoft\s+edge|edge))?"
+    r"[.!]?\s*$",
+    re.I,
+)
+_PURE_APP_OPEN_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:open(?:\s+up)?|launch|focus|switch\s+to)\s+(?P<app>[a-z0-9 ._-]{2,40})[.!]?\s*$",
+    re.I,
+)
+_LIST_TABS_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:list|show|what(?:\s+are)?)\s+(?:all\s+|my\s+)?(?:open\s+)?tabs(?:\s+in\s+(?P<b>[a-z ]+))?\??\s*$",
+    re.I,
+)
+_SWITCH_TAB_RE = re.compile(
+    r"^\s*(?:please\s+)?switch\s+(?:to\s+)?(?:the\s+)?(?P<q>.+?)\s+tab[.!]?\s*$",
+    re.I,
+)
+
+
+class HybridPlanner:
+    """NOCA Planner role: deterministic fast-path + JSON planner using Gemini or Ollama."""
+
+    @staticmethod
+    def try_fast_plan(task: str) -> list[StepSpec] | None:
+        raw = str(task or "").strip()
+        if not raw or _EXTRA_INTENT_RE.search(raw):
+            return None
+
+        m_url = _BROWSER_OPEN_URL_RE.match(raw)
+        if m_url:
+            url = _normalize_url_target(m_url.group("url"))
+            if url is not None:
+                browser = _resolve_browser_name(m_url.group("b1") or m_url.group("b2"))
+                host = _extract_host(url)
+                return [
+                    StepSpec(
+                        id=1,
+                        title=f"Open {host or url} in {browser}",
+                        profile="browser",
+                        action="open_url",
+                        args={"url": url, "browser": browser},
+                        verify=f"Active tab URL contains {host}",
+                    )
+                ]
+
+        m_tabs = _LIST_TABS_RE.match(raw)
+        if m_tabs:
+            browser = _resolve_browser_name(m_tabs.group("b"))
+            return [
+                StepSpec(
+                    id=1,
+                    title=f"List open tabs in {browser}",
+                    profile="browser",
+                    action="list_tabs",
+                    args={"browser": browser},
+                    verify="Tabs returned from browser",
+                )
+            ]
+
+        m_sw = _SWITCH_TAB_RE.match(raw)
+        if m_sw:
+            q = m_sw.group("q").strip()
+            if q and len(q) <= 60:
+                return [
+                    StepSpec(
+                        id=1,
+                        title=f"Switch to '{q}' tab",
+                        profile="browser",
+                        action="switch_tab",
+                        args={"query": q, "browser": "Google Chrome"},
+                        verify=f"Active tab matches {q}",
+                    )
+                ]
+
+        m_app = _PURE_APP_OPEN_RE.match(raw)
+        if m_app:
+            app_name = m_app.group("app").strip()
+            # Ignore URLs (already handled above) and generic multi-word actions
+            if _normalize_url_target(app_name) is None and len(app_name.split()) <= 3:
+                return [
+                    StepSpec(
+                        id=1,
+                        title=f"Open {app_name}",
+                        profile="terminal",
+                        action="open_app",
+                        args={"name": app_name},
+                        verify=f"{app_name} is open/focused",
+                    )
+                ]
+        return None
+
+    @staticmethod
+    def _validate_steps(raw_steps: Any, fallback_task: str) -> list[StepSpec]:
+        if not isinstance(raw_steps, list) or not raw_steps:
+            return [StepSpec(1, fallback_task, "computer", "gui_step", {"instruction": fallback_task})]
+        allowed_actions = {
+            "browser": {"open_url", "list_tabs", "switch_tab", "read_tab"},
+            "terminal": {"open_app", "list_dir", "read_file", "run_safe_cmd"},
+            "computer": {"gui_step"},
+        }
+        out: list[StepSpec] = []
+        for idx, item in enumerate(raw_steps[:5], 1):
+            if not isinstance(item, dict):
+                continue
+            prof = str(item.get("profile") or "computer").strip().lower()
+            act = str(item.get("action") or "gui_step").strip().lower()
+            if prof not in allowed_actions or act not in allowed_actions[prof]:
+                prof, act = "computer", "gui_step"
+            args = item.get("args") if isinstance(item.get("args"), dict) else {}
+            if act == "gui_step" and not args.get("instruction"):
+                args = {"instruction": str(item.get("title") or fallback_task)}
+            out.append(
+                StepSpec(
+                    id=idx,
+                    title=str(item.get("title") or fallback_task)[:120],
+                    profile=prof,  # type: ignore[arg-type]
+                    action=act,
+                    args=args,
+                    verify=str(item.get("verify") or "")[:120],
+                )
+            )
+        return out or [StepSpec(1, fallback_task, "computer", "gui_step", {"instruction": fallback_task})]
+
+    @classmethod
+    def plan(cls, task: str, provider: str = "", ollama_base_url: str | None = None) -> list[StepSpec]:
+        fast = cls.try_fast_plan(task)
+        if fast is not None:
+            return fast
+
+        prompt = (
+            "You are the planner for a NOCA-style hybrid desktop agent.\n"
+            "Break the user's task into 1 to 5 minimal typed steps. Return ONLY a JSON array of objects:\n"
+            '[{"title":"...","profile":"browser|terminal|computer","action":"...","args":{...},"verify":"..."}]\n\n'
+            "Allowed actions:\n"
+            '- browser: open_url {"url":"https://...","browser":"Google Chrome"}, list_tabs {"browser":"Google Chrome"}, '
+            'switch_tab {"query":"...","browser":"Google Chrome"}, read_tab {"browser":"Google Chrome"}\n'
+            '- terminal: open_app {"name":"..."}, list_dir {"path":"..."}, read_file {"path":"..."}, run_safe_cmd {"cmd":"..."}\n'
+            '- computer: gui_step {"instruction":"..."}\n\n'
+            "Rules:\n"
+            "- Prefer browser:open_url over clicking an address bar for any website.\n"
+            "- Prefer terminal:open_app over clicking dock/taskbar icons.\n"
+            "- Use computer:gui_step for clicking buttons, scrolling, reading arbitrary windows, or filling forms.\n\n"
+            f"Task: {task}"
+        )
+
+        raw_json: Any = None
+        api_key = get_gemini_api_key()
+        if api_key:
+            try:
+                url = f"{_GEMINI_BASE_URL}/models/{_PLANNER_MODEL}:generateContent"
+                payload = {
+                    "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                    "generationConfig": {"temperature": 0.0, "maxOutputTokens": 600},
+                }
+                with httpx.Client(timeout=8.0) as client:
+                    resp = client.post(url, headers={"x-goog-api-key": api_key, "content-type": "application/json"}, json=payload)
+                if resp.status_code < 400:
+                    parts = [
+                        p.get("text", "")
+                        for c in resp.json().get("candidates", [])
+                        for p in c.get("content", {}).get("parts", [])
+                        if p.get("text") and not p.get("thought")
+                    ]
+                    text = "".join(parts).strip()
+                    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.I | re.S).strip()
+                    raw_json = json.loads(text)
+            except Exception:
+                raw_json = None
+
+        if raw_json is None:
+            # Optional local Ollama planner fallback (prefer gemma4:12b if installed rather than a pure clicker like mai-ui)
+            try:
+                base = get_ollama_base_url(ollama_base_url)
+                avail = list_ollama_models(base, timeout=1.0)
+                model = "gemma4:12b" if "gemma4:12b" in avail else (avail[0] if avail else "")
+                if model:
+                    payload = {
+                        "model": model,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "stream": False,
+                        "think": False,
+                        "format": "json",
+                        "options": {"temperature": 0.0, "num_predict": 400},
+                    }
+                    with httpx.Client(timeout=10.0) as client:
+                        resp = client.post(f"{base}/api/chat", json=payload)
+                    if resp.status_code < 400:
+                        txt = str(((resp.json().get("message") or {}).get("content")) or "").strip()
+                        parsed = json.loads(txt)
+                        raw_json = parsed if isinstance(parsed, list) else parsed.get("steps")
+            except Exception:
+                raw_json = None
+
+        return cls._validate_steps(raw_json, task)
+
+
+class NocaHybridOrchestrator:
+    """Runs typed NOCA-style plans across Browser, Terminal, and Computer profiles with evidence gating."""
+
+    def __init__(self, runs_dir: Path | None = None) -> None:
+        self.browser = BrowserController()
+        self.terminal = TerminalController()
+        self.runs_dir = runs_dir or RUNS_DIR
+
+    def _execute_profile(self, step: StepSpec) -> StepEvidence:
+        if step.profile == "browser":
+            if step.action == "open_url":
+                return self.browser.open_url(step.id, str(step.args.get("url") or ""), str(step.args.get("browser") or "Google Chrome"))
+            if step.action == "list_tabs":
+                return self.browser.list_tabs(step.id, str(step.args.get("browser") or "Google Chrome"))
+            if step.action == "switch_tab":
+                return self.browser.switch_tab(step.id, str(step.args.get("query") or ""), str(step.args.get("browser") or "Google Chrome"))
+            if step.action == "read_tab":
+                return self.browser.read_tab(step.id, str(step.args.get("browser") or "Google Chrome"))
+        elif step.profile == "terminal":
+            if step.action == "open_app":
+                return self.terminal.open_app(step.id, str(step.args.get("name") or ""))
+            if step.action == "list_dir":
+                return self.terminal.list_dir(step.id, str(step.args.get("path") or "."))
+            if step.action == "read_file":
+                return self.terminal.read_file(step.id, str(step.args.get("path") or ""))
+            if step.action == "run_safe_cmd":
+                return self.terminal.run_safe_cmd(step.id, str(step.args.get("cmd") or ""))
+        return StepEvidence(step.id, step.profile, False, f"Unsupported {step.profile}:{step.action}", {})
+
+    def _write_trace(self, task: str, result: HybridResult) -> str:
+        try:
+            self.runs_dir.mkdir(parents=True, exist_ok=True)
+            ts = time.strftime("%Y%m%d-%H%M%S")
+            path = self.runs_dir / f"hybrid-{ts}-{uuid.uuid4().hex[:6]}.jsonl"
+            lines = [
+                json.dumps({"kind": "hybrid.start", "task": task, "steps": [asdict(s) for s in result.steps]}),
+                *[json.dumps({"kind": "hybrid.evidence", **asdict(e)}) for e in result.evidence],
+                json.dumps({"kind": "hybrid.done", "status": result.status, "summary": result.summary, "duration_s": round(result.duration_s, 3)}),
+            ]
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            return str(path)
+        except Exception:
+            return ""
+
+    def run(
+        self,
+        task: str,
+        *,
+        steps: list[StepSpec] | None = None,
+        provider: str = "",
+        ollama_base_url: str | None = None,
+        computer_step_fn: Callable[[StepSpec, str], StepEvidence] | None = None,
+        cancel_fn: Callable[[], bool] | None = None,
+        on_log: Callable[[str, str], None] | None = None,
+        on_checklist: Callable[[list[dict[str, Any]]], None] | None = None,
+        on_state: Callable[[str], None] | None = None,
+    ) -> HybridResult:
+        t0 = time.perf_counter()
+        log = on_log or (lambda _k, _m: None)
+        set_state = on_state or (lambda _s: None)
+        cancelled = cancel_fn or (lambda: False)
+
+        plan = steps if steps is not None else HybridPlanner.plan(task, provider=provider, ollama_base_url=ollama_base_url)
+        ledger = CompactStepLedger()
+        evidences: list[StepEvidence] = []
+        checklist_items = [{"step": f"[{s.profile}] {s.title}", "done": False, "note": ""} for s in plan]
+        if on_checklist:
+            on_checklist(list(checklist_items))
+        log("plan", "Hybrid plan: " + " | ".join(f"[{s.profile}:{s.action}] {s.title}" for s in plan))
+
+        status: Literal["succeeded", "failed", "stopped"] = "succeeded"
+        for idx, step in enumerate(plan):
+            if cancelled():
+                status = "stopped"
+                break
+            set_state("acting" if step.profile != "computer" else "thinking")
+            log("cmd", f"Step {step.id}/{len(plan)} [{step.profile}:{step.action}] {step.title}")
+
+            if step.profile == "computer":
+                if computer_step_fn is None:
+                    ev = StepEvidence(step.id, "computer", False, "No computer executor configured for this step.", {})
+                else:
+                    ev = computer_step_fn(step, ledger.render())
+            else:
+                ev = self._execute_profile(step)
+                if not ev.ok and computer_step_fn is not None and not cancelled():
+                    log("warn", f"Profile {step.profile}:{step.action} failed ({ev.summary}); falling back to computer profile.")
+                    fallback = StepSpec(
+                        step.id,
+                        step.title,
+                        "computer",
+                        "gui_step",
+                        {"instruction": step.title},
+                        step.verify,
+                    )
+                    ev = computer_step_fn(fallback, ledger.render())
+
+            evidences.append(ev)
+            ledger.add(step, ev)
+            checklist_items[idx] = {
+                "step": f"[{step.profile}] {step.title}",
+                "done": bool(ev.ok),
+                "note": ev.summary[:80],
+            }
+            if on_checklist:
+                on_checklist(list(checklist_items))
+            log("done" if ev.ok else "warn", ev.summary)
+            if not ev.ok:
+                status = "stopped" if cancelled() else "failed"
+                break
+
+        dt = time.perf_counter() - t0
+        if status == "stopped":
+            summary = "Stopped by user."
+        elif evidences:
+            summary = evidences[-1].summary
+        else:
+            summary = "No steps executed."
+
+        result = HybridResult(status=status, summary=summary, steps=plan, evidence=evidences, duration_s=dt)
+        result.log_path = self._write_trace(task, result)
+        set_state("idle")
+        return result

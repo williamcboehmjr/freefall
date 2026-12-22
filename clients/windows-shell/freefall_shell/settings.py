@@ -104,6 +104,7 @@ class AppSettings:
     panel_collapsed: bool = False
     use_uia: bool = True
     instant_commands: bool = True
+    hybrid_mode: bool = True
     start_on_login: bool = False
 
     # Models

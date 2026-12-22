@@ -131,7 +131,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
         confirmations=cfg.confirmations and not args.no_confirm,
         fast_path=cfg.risk_fast_path,
     )
-    tasks = TaskStore(Path(cfg.data_dir) / "tasks.sqlite", session=tele.session_id)
+    tasks = TaskStore(":memory:", session=tele.session_id)
     brain = SmartBrain(
         provider=provider,
         decider=decider,

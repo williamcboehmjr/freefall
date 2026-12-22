@@ -2071,6 +2071,8 @@ class SettingsDialog(QDialog):
         self._use_uia.setChecked(s.use_uia)
         self._instant_cmds = QCheckBox("Enable zero-LLM Instant Commands (open, scroll, tabs, zoom)")
         self._instant_cmds.setChecked(s.instant_commands)
+        self._hybrid_mode = QCheckBox("NOCA Hybrid Orchestrator (Browser + Terminal + Computer profiles)")
+        self._hybrid_mode.setChecked(bool(getattr(s, "hybrid_mode", True)))
         self._start_login = QCheckBox("Start Freefall minimized to tray on Windows login")
         self._start_login.setChecked(s.start_on_login)
 
@@ -2080,6 +2082,7 @@ class SettingsDialog(QDialog):
         v_gen.insertWidget(v_gen.count() - 1, self._show_prev)
         v_gen.insertWidget(v_gen.count() - 1, self._use_uia)
         v_gen.insertWidget(v_gen.count() - 1, self._instant_cmds)
+        v_gen.insertWidget(v_gen.count() - 1, self._hybrid_mode)
         v_gen.insertWidget(v_gen.count() - 1, self._start_login)
         self._stack.addWidget(p_gen)
 
@@ -2504,6 +2507,7 @@ class SettingsDialog(QDialog):
         self._show_prev.setChecked(d.show_preview)
         self._use_uia.setChecked(d.use_uia)
         self._instant_cmds.setChecked(d.instant_commands)
+        self._hybrid_mode.setChecked(d.hybrid_mode)
         self._start_login.setChecked(d.start_on_login)
         self._model.setCurrentText(d.provider)
         self._live_model.setCurrentText(d.live_model)
@@ -2558,6 +2562,7 @@ class SettingsDialog(QDialog):
             panel_collapsed=self._settings.panel_collapsed,
             use_uia=self._use_uia.isChecked(),
             instant_commands=self._instant_cmds.isChecked(),
+            hybrid_mode=self._hybrid_mode.isChecked(),
             start_on_login=self._start_login.isChecked(),
             provider=self._model.currentText().strip() or "gemini:gemini-4-hydrogen",
             live_model=self._live_model.currentText().strip() or "gemini-4-live",
