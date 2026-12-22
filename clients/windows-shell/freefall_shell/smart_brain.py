@@ -108,8 +108,8 @@ def repair_line(line: str) -> tuple[str, bool]:
     if not s or s.startswith("```"):
         return line, False
 
-    # Strip XML/tool wrapper tags emitted by local VLMs (e.g. <action>wait 3000</action>)
-    stripped_tags = re.sub(r"</?(?:action|tool_code|command|cmd)\s*>", "", s, flags=re.I).strip()
+    # Strip XML/tool wrapper tags emitted by local VLMs (e.g. <action>wait 3000</action>, <tool>click 313 508</tool>)
+    stripped_tags = re.sub(r"</?(?:action|tool_code|tool|command|cmd)\s*>", "", s, flags=re.I).strip()
     tags_changed = stripped_tags != s
     if not stripped_tags:
         return line, False

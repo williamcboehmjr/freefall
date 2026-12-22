@@ -45,6 +45,10 @@ class SmartSession(Session):
 
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
         sink.held.keys = list(self.state.get("held", []))
+        try:
+            self.confirmations = bool(getattr(load_settings(), "confirm_destructive", False))
+        except Exception:
+            pass
         guide = self.mode == "guide"
         ptr = None if guide else self.pointer()
         if ptr is None and not guide:
