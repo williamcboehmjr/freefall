@@ -805,6 +805,9 @@ class SmartBrainMixin:
                 break
 
             await self._settle()
+            # Give browser/app UI clicks ~1s to finish navigating & painting before the next screenshot
+            if not self.cfg.dry_run and (self._turn_verbs & {"click", "double"}):
+                await asyncio.sleep(1.0)
             # Turn-level loop breaker: catch identical repeated command sequences (e.g. local VLMs looping ctrl+t / type)
             turn_sig = tuple(
                 str(c).strip().lower()
@@ -817,7 +820,10 @@ class SmartBrainMixin:
                     if self._turn_repeat_streak >= 2:
                         cur = self.ring.newest()
                         prov_spec = f"{getattr(self.provider, 'vendor', '')}:{getattr(self.provider, 'model', '')}".strip(":")
-                        if cur is not None:
+                        is_pure_query = bool(_QUERY_TASK_RE.search(task)) and not bool(
+                            re.search(r"\b(click|press|type|submit|select|scroll)\b", task, re.I)
+                        )
+                        if cur is not None and is_pure_query:
                             ans = await asyncio.to_thread(extract_screen_answer, task, cur.jpeg, self.confirmed, prov_spec)
                             if ans.get("answered") and ans.get("quoted_answer"):
                                 result.status = "done"
