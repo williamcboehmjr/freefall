@@ -22,7 +22,7 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Literal
-from urllib.parse import urlsplit
+from urllib.parse import quote_plus, urlsplit
 
 import httpx
 
@@ -231,6 +231,21 @@ class BrowserController:
 
         b_esc = _escape_applescript(target_browser)
         u_esc = _escape_applescript(norm)
+        # Only reuse an existing tab when the URL is NOT a query/search URL with distinct parameters
+        is_search_like = ("?q=" in norm.lower()) or ("&q=" in norm.lower()) or ("?search_query=" in norm.lower())
+        reuse_clause = (
+            "    set foundIdx to 0\n"
+            if is_search_like
+            else (
+                "    set foundIdx to 0\n"
+                "    repeat with ti from 1 to (count of tabs of targetWin)\n"
+                f'      if (URL of tab ti of targetWin) contains "{_escape_applescript(want_host)}" then\n'
+                "        set foundIdx to ti\n"
+                "        exit repeat\n"
+                "      end if\n"
+                "    end repeat\n"
+            )
+        )
         if target_browser == "Safari":
             script = (
                 f'tell application "{b_esc}"\n'
@@ -263,13 +278,7 @@ class BrowserController:
                 "    set targetWin to make new window\n"
                 f'    set URL of active tab of targetWin to "{u_esc}"\n'
                 "  else\n"
-                "    set foundIdx to 0\n"
-                "    repeat with ti from 1 to (count of tabs of targetWin)\n"
-                f'      if (URL of tab ti of targetWin) contains "{_escape_applescript(want_host)}" then\n'
-                "        set foundIdx to ti\n"
-                "        exit repeat\n"
-                "      end if\n"
-                "    end repeat\n"
+                f"{reuse_clause}"
                 "    if foundIdx > 0 then\n"
                 "      set active tab index of targetWin to foundIdx\n"
                 "    else\n"
@@ -291,18 +300,26 @@ class BrowserController:
             except Exception:
                 subprocess.Popen(["open", norm])
 
+        def _url_matches(cand: str) -> bool:
+            cl = (cand or "").lower()
+            if not cl:
+                return False
+            if is_search_like:
+                q_part = norm.split("?", 1)[1].lower()
+                return bool(want_host and want_host in _extract_host(cand) and q_part in cl)
+            return bool(want_host and (want_host in _extract_host(cand) or want_host in cl))
+
         def _find_matching_tab_mac() -> tuple[str, str, bool]:
-            # Check active tab of front window first, then scan all windows for the target host
+            # Check active tab of front window first, then scan all windows for the target host/query
             u, t = self._active_tab_info_mac(target_browser)
-            ch = _extract_host(u)
-            if want_host and (want_host in ch or want_host in u.lower()):
+            if _url_matches(u):
                 return u, t, True
             listed = self.list_tabs(step_id, target_browser)
             if listed.ok:
                 for tb in listed.evidence.get("tabs") or []:
                     tu = str(tb.get("url") or "")
                     tt = str(tb.get("title") or "")
-                    if want_host and (want_host in _extract_host(tu) or want_host in tu.lower()):
+                    if _url_matches(tu):
                         return tu, tt, True
             return u, t, False
 
@@ -311,7 +328,7 @@ class BrowserController:
         if ok and "\t" in out:
             u0, t0 = out.split("\t", 1)
             final_url, final_title = u0.strip(), t0.strip()
-            if want_host and (want_host in _extract_host(final_url) or want_host in final_url.lower()):
+            if _url_matches(final_url):
                 matched = True
         while time.time() < deadline:
             cur_url, cur_title, cur_match = _find_matching_tab_mac()
@@ -357,6 +374,28 @@ class BrowserController:
                 "fallback": used_fallback,
             },
         )
+
+    def search_web(
+        self,
+        step_id: int,
+        query: str,
+        engine: str = "google",
+        browser: str = "Google Chrome",
+    ) -> StepEvidence:
+        q = str(query or "").strip().strip('"').strip("'")
+        if not q:
+            return StepEvidence(step_id, "browser", False, "Empty search query", {})
+        enc = quote_plus(q)
+        eng = (engine or "google").strip().lower()
+        url_map = {
+            "google": f"https://www.google.com/search?q={enc}",
+            "duckduckgo": f"https://duckduckgo.com/?q={enc}",
+            "ddg": f"https://duckduckgo.com/?q={enc}",
+            "bing": f"https://www.bing.com/search?q={enc}",
+            "youtube": f"https://www.youtube.com/results?search_query={enc}",
+        }
+        search_url = url_map.get(eng, url_map["google"])
+        return self.open_url(step_id, search_url, browser=browser, wait_s=5.0)
 
     def list_tabs(self, step_id: int, browser: str = "Google Chrome") -> StepEvidence:
         target_browser = _resolve_browser_name(browser)
@@ -568,6 +607,17 @@ class TerminalController:
             return StepEvidence(step_id, "terminal", False, f"Command error: {exc}", {"cmd": raw})
 
 
+_SEARCH_WEB_RE = re.compile(
+    r"^\s*(?:please\s+)?"
+    r"(?:(?:open(?:\s+up)?|launch|focus|use)\s+(?P<b1>google\s+chrome|chrome|safari|brave(?:\s+browser)?|arc|microsoft\s+edge|edge)\s+(?:and\s+)?)?"
+    r"(?:(?:go\s+to|open|visit)\s+(?:https?://(?:www\.)?)?(?P<e1>google|duckduckgo|bing|youtube)(?:\s+search|\.com)?\s+(?:and\s+)?)?"
+    r"(?:search(?:\s+(?:on\s+)?(?P<e2>google|duckduckgo|bing|youtube))?\s+for\s+|google\s+)"
+    r"(?P<query>.+?)"
+    r"(?:\s+(?:and\s+(?:then\s+)?|,\s*(?:and\s+)?|then\s+)(?P<follow>(?:go\s+to|open|click|select|visit|read|tell|summarize)\s+.+))?"
+    r"(?:\s+(?:in|on|with|using)\s+(?P<b2>google\s+chrome|chrome|safari|brave(?:\s+browser)?|arc|microsoft\s+edge|edge))?"
+    r"[.!]?\s*$",
+    re.I,
+)
 _BROWSER_OPEN_URL_RE = re.compile(
     r"^\s*(?:please\s+)?"
     r"(?:(?:open(?:\s+up)?|launch|focus|switch\s+to|go\s+to|use)\s+"
@@ -599,7 +649,49 @@ class HybridPlanner:
     @staticmethod
     def try_fast_plan(task: str) -> list[StepSpec] | None:
         raw = str(task or "").strip()
-        if not raw or _EXTRA_INTENT_RE.search(raw):
+        if not raw:
+            return None
+
+        # Match web search tasks BEFORE the generic _EXTRA_INTENT_RE filter so
+        # "open chrome and go to google search and search for cats and go to the first link"
+        # cleanly splits into Step 1 browser:search_web + Step 2 computer:gui_step!
+        m_srch = _SEARCH_WEB_RE.match(raw)
+        if m_srch:
+            query = (m_srch.group("query") or "").strip().strip('"').strip("'")
+            # Trim trailing "in chrome" if absorbed into query
+            b_from_query = None
+            mq_b = re.search(r"\s+(?:in|on)\s+(google\s+chrome|chrome|safari|brave(?:\s+browser)?|arc|microsoft\s+edge|edge)$", query, re.I)
+            if mq_b:
+                b_from_query = mq_b.group(1)
+                query = query[: mq_b.start()].strip()
+            if query:
+                engine = (m_srch.group("e1") or m_srch.group("e2") or "google").strip().lower()
+                browser = _resolve_browser_name(m_srch.group("b1") or m_srch.group("b2") or b_from_query)
+                follow = (m_srch.group("follow") or "").strip()
+                steps = [
+                    StepSpec(
+                        id=1,
+                        title=f"Search {engine.title()} for '{query}'",
+                        profile="browser",
+                        action="search_web",
+                        args={"query": query, "engine": engine, "browser": browser},
+                        verify=f"{engine.title()} search results for {query} loaded",
+                    )
+                ]
+                if follow:
+                    steps.append(
+                        StepSpec(
+                            id=2,
+                            title=follow,
+                            profile="computer",
+                            action="gui_step",
+                            args={"instruction": f"{follow} on the {engine.title()} search results page for '{query}'"},
+                            verify=f"Completed: {follow}",
+                        )
+                    )
+                return steps
+
+        if _EXTRA_INTENT_RE.search(raw):
             return None
 
         m_url = _BROWSER_OPEN_URL_RE.match(raw)
@@ -670,7 +762,7 @@ class HybridPlanner:
         if not isinstance(raw_steps, list) or not raw_steps:
             return [StepSpec(1, fallback_task, "computer", "gui_step", {"instruction": fallback_task})]
         allowed_actions = {
-            "browser": {"open_url", "list_tabs", "switch_tab", "read_tab"},
+            "browser": {"open_url", "search_web", "list_tabs", "switch_tab", "read_tab"},
             "terminal": {"open_app", "list_dir", "read_file", "run_safe_cmd"},
             "computer": {"gui_step"},
         }
@@ -708,11 +800,14 @@ class HybridPlanner:
             "Break the user's task into 1 to 5 minimal typed steps. Return ONLY a JSON array of objects:\n"
             '[{"title":"...","profile":"browser|terminal|computer","action":"...","args":{...},"verify":"..."}]\n\n'
             "Allowed actions:\n"
-            '- browser: open_url {"url":"https://...","browser":"Google Chrome"}, list_tabs {"browser":"Google Chrome"}, '
+            '- browser: open_url {"url":"https://...","browser":"Google Chrome"}, '
+            'search_web {"query":"...","engine":"google","browser":"Google Chrome"}, '
+            'list_tabs {"browser":"Google Chrome"}, '
             'switch_tab {"query":"...","browser":"Google Chrome"}, read_tab {"browser":"Google Chrome"}\n'
             '- terminal: open_app {"name":"..."}, list_dir {"path":"..."}, read_file {"path":"..."}, run_safe_cmd {"cmd":"..."}\n'
             '- computer: gui_step {"instruction":"..."}\n\n'
             "Rules:\n"
+            "- Prefer browser:search_web for any web search (bypasses browser omnibox autosuggest).\n"
             "- Prefer browser:open_url over clicking an address bar for any website.\n"
             "- Prefer terminal:open_app over clicking dock/taskbar icons.\n"
             "- Use computer:gui_step for clicking buttons, scrolling, reading arbitrary windows, or filling forms.\n\n"
@@ -728,7 +823,7 @@ class HybridPlanner:
                     "contents": [{"role": "user", "parts": [{"text": prompt}]}],
                     "generationConfig": {"temperature": 0.0, "maxOutputTokens": 600},
                 }
-                with httpx.Client(timeout=8.0) as client:
+                with httpx.Client(timeout=12.0) as client:
                     resp = client.post(url, headers={"x-goog-api-key": api_key, "content-type": "application/json"}, json=payload)
                 if resp.status_code < 400:
                     parts = [
@@ -739,7 +834,12 @@ class HybridPlanner:
                     ]
                     text = "".join(parts).strip()
                     text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.I | re.S).strip()
-                    raw_json = json.loads(text)
+                    try:
+                        raw_json = json.loads(text)
+                    except json.JSONDecodeError:
+                        m_arr = re.search(r"\[.*\]", text, re.S)
+                        if m_arr:
+                            raw_json = json.loads(m_arr.group(0))
             except Exception:
                 raw_json = None
 
@@ -758,12 +858,17 @@ class HybridPlanner:
                         "format": "json",
                         "options": {"temperature": 0.0, "num_predict": 400},
                     }
-                    with httpx.Client(timeout=10.0) as client:
+                    with httpx.Client(timeout=20.0) as client:
                         resp = client.post(f"{base}/api/chat", json=payload)
                     if resp.status_code < 400:
                         txt = str(((resp.json().get("message") or {}).get("content")) or "").strip()
-                        parsed = json.loads(txt)
-                        raw_json = parsed if isinstance(parsed, list) else parsed.get("steps")
+                        try:
+                            parsed = json.loads(txt)
+                        except json.JSONDecodeError:
+                            m_arr = re.search(r"\[.*\]", txt, re.S)
+                            parsed = json.loads(m_arr.group(0)) if m_arr else None
+                        if parsed is not None:
+                            raw_json = parsed if isinstance(parsed, list) else parsed.get("steps")
             except Exception:
                 raw_json = None
 
@@ -782,6 +887,13 @@ class NocaHybridOrchestrator:
         if step.profile == "browser":
             if step.action == "open_url":
                 return self.browser.open_url(step.id, str(step.args.get("url") or ""), str(step.args.get("browser") or "Google Chrome"))
+            if step.action == "search_web":
+                return self.browser.search_web(
+                    step.id,
+                    str(step.args.get("query") or ""),
+                    str(step.args.get("engine") or "google"),
+                    str(step.args.get("browser") or "Google Chrome"),
+                )
             if step.action == "list_tabs":
                 return self.browser.list_tabs(step.id, str(step.args.get("browser") or "Google Chrome"))
             if step.action == "switch_tab":

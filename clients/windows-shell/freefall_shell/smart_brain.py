@@ -228,6 +228,8 @@ class SmartBrainMixin:
         self._navigated_url = False
         self._turn_fg_wid: int = 0
         self._turn_fg_title: str = ""
+        self._turn_reobserve: bool = False
+        self._omnibox_armed: bool = False
         if not hasattr(self, "_pause_file"):
             self._pause_file = None
 
@@ -369,8 +371,81 @@ class SmartBrainMixin:
                 self._finish_timing(timing)
                 return
 
+        # Per-action fresh-screenshot guard for local VLMs: never chain blind click/type/return bursts
+        is_ollama_vendor = str(getattr(self.provider, "vendor", "")).lower() == "ollama"
+        if (
+            not self.cfg.dry_run
+            and not self._releasing
+            and is_ollama_vendor
+            and getattr(self, "_turn_reobserve", False)
+            and cmd.verb not in {"wait", "done", "say", "answer", "note"}
+        ):
+            self._not_run(cmd)
+            if assessment is not None:
+                assessment.cancel()
+            await self.gate.finalize(cmd, Verdict("deny", "reobserve_before_next_action"))
+            timing.dispatched_t = self.clock.now()
+            timing.extra["verdict"] = "deny"
+            timing.extra["repeat_skipped"] = True
+            timing.extra.setdefault("cmd_id", "reobserve_pause")
+            self.feedback.append(
+                "Paused after previous action to capture a fresh screenshot first. Inspect the updated screen before your next action."
+            )
+            self._log("reobserve_pause", skipped=cmd.raw)
+            self._finish_timing(timing)
+            return
+
+        # Chrome/browser omnibox URL bypass: intercept typing a URL after cmd+l / cmd+t so autosuggest cannot hijack it
+        if (
+            not self.cfg.dry_run
+            and not self._releasing
+            and cmd.verb == "type"
+            and getattr(self, "_omnibox_armed", False)
+        ):
+            typed_url = _normalize_url_target(str(cmd.args.get("text") or ""))
+            if typed_url is not None:
+                fg_title = str(getattr(self, "_turn_fg_title", "") or "")
+                if not fg_title:
+                    try:
+                        _, fg_title, _ = await asyncio.to_thread(foreground_display)
+                    except Exception:
+                        fg_title = ""
+                fg_low = fg_title.lower()
+                browser_map = (
+                    ("google chrome", "Google Chrome"),
+                    ("chrome", "Google Chrome"),
+                    ("safari", "Safari"),
+                    ("brave", "Brave Browser"),
+                    ("arc", "Arc"),
+                    ("edge", "Microsoft Edge"),
+                )
+                fg_browser = next((name for key, name in browser_map if key in fg_low), None)
+                if fg_browser:
+                    from .noca_hybrid import BrowserController
+
+                    self._not_run(cmd)
+                    if assessment is not None:
+                        assessment.cancel()
+                    ev = await asyncio.to_thread(BrowserController().open_url, 0, typed_url, fg_browser)
+                    await self.gate.finalize(cmd, Verdict("allow", "omnibox_bypass"))
+                    timing.dispatched_t = self.clock.now()
+                    timing.extra["verdict"] = "allow"
+                    timing.extra.setdefault("cmd_id", "omnibox_bypass")
+                    self._omnibox_armed = False
+                    self._turn_reobserve = True
+                    self._navigated_url = False
+                    self.confirmed.append(f'open "{typed_url}" (via browser controller, bypassed omnibox autosuggest)')
+                    self.feedback.append(
+                        f"Bypassed browser autosuggest and opened {ev.summary}. Look at the updated screen before your next action."
+                    )
+                    self._log("omnibox_bypass", url=typed_url, browser=fg_browser, ok=ev.ok)
+                    self._finish_timing(timing)
+                    return
+
         await super()._dispatch(cmd, timing, frame, assessment, plan)
         if timing.extra.get("verdict") == "allow" and not timing.extra.get("error"):
+            if cmd.verb in {"click", "double", "type", "open"} and is_ollama_vendor:
+                self._turn_reobserve = True
             if cmd.verb == "open":
                 app_raw = str(cmd.args.get("text") or "").strip()
                 is_open_url = _normalize_url_target(app_raw) is not None
@@ -398,6 +473,8 @@ class SmartBrainMixin:
                 self._dup_click_streak = 0
             elif cmd.verb == "press":
                 keys_raw = str(cmd.args.get("key") or " ".join(cmd.args.get("keys") or [])).lower()
+                if any(combo in keys_raw for combo in ("cmd+l", "ctrl+l", "cmd+t", "ctrl+t")):
+                    self._omnibox_armed = True
                 if self._navigated_url and ("return" in keys_raw or "enter" in keys_raw):
                     await asyncio.sleep(1.5)
                     self._navigated_url = False
@@ -416,6 +493,8 @@ class SmartBrainMixin:
 
     async def _turn(self, turn: int) -> tuple[int, bool]:
         self._init_smart_state()
+        self._turn_reobserve = False
+        self._omnibox_armed = False
         try:
             wid, title, _ = await asyncio.to_thread(foreground_display)
             self._turn_fg_wid = int(wid or 0)
@@ -511,7 +590,7 @@ class SmartBrainMixin:
                 "Freefall automatically scales 0..1000 to the exact active display resolution (RDP, Chrome Remote Desktop, macOS Retina, or multi-monitor).\n"
                 f'BROWSER & URLS: To open any website, write `open "https://example.com"` directly — never click the address bar. '
                 f'If typing a URL in an existing browser, use `press {mod}+l`, `type "..."`, `press return`, `wait 2000` (never click after {mod}+t or {mod}+l).\n'
-                f'LOCAL MODEL RULE: Once the requested app or website is visibly open on screen, IMMEDIATELY output `done "<what you see>"` on the next turn — never repeat open/{mod}+t/type.'
+                f'LOCAL MODEL RULE: Output ONE action per turn (e.g. one click, or one type) so Freefall captures a fresh screenshot after each action. Once the requested app or website is visibly open on screen, IMMEDIATELY output `done "<what you see>"` on the next turn — never repeat open/{mod}+t/type.'
             )
 
         # Dynamic initial budget via Gemini Decisions API (floor 16)
