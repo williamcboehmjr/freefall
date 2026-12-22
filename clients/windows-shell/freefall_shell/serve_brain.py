@@ -193,7 +193,7 @@ class SmartSession(Session):
                                     self.planning = None
                                 total_cmds += int(getattr(s_res, "commands", 0) or 0)
                                 s_said = " ".join(step_brain.said[-2:])
-                                s_summary = s_res.summary or s_said or s_res.status
+                                s_summary = s_res.summary or s_res.error or s_said or s_res.status
                                 from .noca_hybrid import StepEvidence
 
                                 ev_c = StepEvidence(step.id, "computer", s_res.status == "done", s_summary, {})

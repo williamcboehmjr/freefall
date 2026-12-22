@@ -178,14 +178,30 @@ class RepairingLineParser(LineParser):
                 cleaned = re.split(r"</think>", cleaned, maxsplit=1, flags=re.I)[1]
                 if not cleaned.strip():
                     return []
+                low = cleaned.lower()
             else:
                 return []
+        elif "</think>" in low:
+            # Handle prefilled <think>\n where the model emits closing </think> without opening <think>
+            cleaned = re.split(r"</think>", cleaned, maxsplit=1, flags=re.I)[1]
+            if not cleaned.strip():
+                return []
+            low = cleaned.lower()
         if "<think>" in low:
             before, _after = re.split(r"<think>", cleaned, maxsplit=1, flags=re.I)
             self._in_think = True
             cleaned = before
             if not cleaned.strip():
                 return []
+            low = cleaned.lower()
+        stripped = low.strip()
+        if (
+            (re.match(r"^wait\b", stripped) and not re.match(r"^wait(?:\s+\d+)?$", stripped))
+            or re.match(r"^(?:click|move|double|drag|scroll)[,;:—–-]\s", stripped)
+            or re.match(r"^(?:click|move|double|drag|scroll)\s+[a-z]", stripped)
+        ):
+            self.prose.append(cleaned)
+            return []
         repaired, changed = repair_line(cleaned)
         return super()._line(repaired if changed else cleaned)
 
@@ -308,6 +324,7 @@ class SmartBrainMixin:
             not self.cfg.dry_run
             and not self._releasing
             and str(getattr(self.provider, "vendor", "")).lower() == "ollama"
+            and getattr(self, "space", "") != "norm1000"
             and cmd.verb in POINTER
             and frame is not None
         ):
