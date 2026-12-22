@@ -243,16 +243,42 @@ class BrowserController:
                 "end tell"
             )
         else:
+            # Avoid single-tab PWA app windows (e.g. Messenger); find or create a normal browser window and bring it forward.
             script = (
                 f'tell application "{b_esc}"\n'
                 "  activate\n"
-                "  if (count of windows) is 0 then\n"
-                f'    make new window\n'
-                f'    set URL of active tab of front window to "{u_esc}"\n'
+                "  set targetWin to missing value\n"
+                "  repeat with w in windows\n"
+                "    try\n"
+                '      if (mode of w) is "normal" and (count of tabs of w) > 0 then\n'
+                '        set curU to URL of active tab of w\n'
+                '        if curU does not start with "chrome-extension://" and curU does not contain "facebook.com/messages" and curU does not contain "messages.google.com" then\n'
+                "          set targetWin to w\n"
+                "          exit repeat\n"
+                "        end if\n"
+                "      end if\n"
+                "    end try\n"
+                "  end repeat\n"
+                "  if targetWin is missing value then\n"
+                "    set targetWin to make new window\n"
+                f'    set URL of active tab of targetWin to "{u_esc}"\n'
                 "  else\n"
-                f'    set newTab to make new tab at end of tabs of front window with properties {{URL:"{u_esc}"}}\n'
-                "    set active tab index of front window to (count of tabs of front window)\n"
+                "    set foundIdx to 0\n"
+                "    repeat with ti from 1 to (count of tabs of targetWin)\n"
+                f'      if (URL of tab ti of targetWin) contains "{_escape_applescript(want_host)}" then\n'
+                "        set foundIdx to ti\n"
+                "        exit repeat\n"
+                "      end if\n"
+                "    end repeat\n"
+                "    if foundIdx > 0 then\n"
+                "      set active tab index of targetWin to foundIdx\n"
+                "    else\n"
+                f'      make new tab at end of tabs of targetWin with properties {{URL:"{u_esc}"}}\n'
+                "      set active tab index of targetWin to (count of tabs of targetWin)\n"
+                "    end if\n"
                 "  end if\n"
+                "  set index of targetWin to 1\n"
+                '  return (URL of active tab of targetWin) & "\t" & (title of active tab of targetWin)\n'
                 "end tell"
             )
 
@@ -265,45 +291,69 @@ class BrowserController:
             except Exception:
                 subprocess.Popen(["open", norm])
 
+        def _find_matching_tab_mac() -> tuple[str, str, bool]:
+            # Check active tab of front window first, then scan all windows for the target host
+            u, t = self._active_tab_info_mac(target_browser)
+            ch = _extract_host(u)
+            if want_host and (want_host in ch or want_host in u.lower()):
+                return u, t, True
+            listed = self.list_tabs(step_id, target_browser)
+            if listed.ok:
+                for tb in listed.evidence.get("tabs") or []:
+                    tu = str(tb.get("url") or "")
+                    tt = str(tb.get("title") or "")
+                    if want_host and (want_host in _extract_host(tu) or want_host in tu.lower()):
+                        return tu, tt, True
+            return u, t, False
+
         deadline = time.time() + max(1.0, wait_s)
         final_url, final_title, matched = "", "", False
+        if ok and "\t" in out:
+            u0, t0 = out.split("\t", 1)
+            final_url, final_title = u0.strip(), t0.strip()
+            if want_host and (want_host in _extract_host(final_url) or want_host in final_url.lower()):
+                matched = True
         while time.time() < deadline:
-            cur_url, cur_title = self._active_tab_info_mac(target_browser)
-            if cur_url:
+            cur_url, cur_title, cur_match = _find_matching_tab_mac()
+            if cur_match:
+                final_url, final_title, matched = cur_url, cur_title, True
+                if not final_title or final_title == final_url:
+                    time.sleep(0.5)
+                    u2, t2, m2 = _find_matching_tab_mac()
+                    if m2:
+                        final_url, final_title = u2, t2
+                break
+            elif cur_url and not final_url:
                 final_url, final_title = cur_url, cur_title
-                cur_host = _extract_host(cur_url)
-                if want_host and (want_host in cur_host or want_host in cur_url.lower() or want_host in cur_title.lower()):
-                    matched = True
-                    # Give page title a brief moment to settle if still blank/URL
-                    if not final_title or final_title == final_url:
-                        time.sleep(0.5)
-                        u2, t2 = self._active_tab_info_mac(target_browser)
-                        if u2:
-                            final_url, final_title = u2, t2
-                    break
             time.sleep(0.35)
 
-        if not final_url and used_fallback:
+        if not matched:
             return StepEvidence(
                 step_id,
                 "browser",
                 False,
-                f"Could not verify {norm} opened in {target_browser} ({out})",
-                {"browser": target_browser, "url": norm, "host_matched": False},
+                f"Could not verify {want_host or norm} opened in {target_browser} (active: {final_url or 'none'})",
+                {
+                    "browser": target_browser,
+                    "requested_url": norm,
+                    "url": final_url,
+                    "title": final_title,
+                    "host_matched": False,
+                    "fallback": used_fallback,
+                },
             )
-        label = f"{final_title} ({final_url})" if final_title else (final_url or norm)
-        ev_ok = matched or (ok and bool(final_url))
+        label = f"{final_title} ({final_url})" if final_title else final_url
         return StepEvidence(
             step_id,
             "browser",
-            ev_ok,
+            True,
             f"Opened {label} in {target_browser}",
             {
                 "browser": target_browser,
                 "requested_url": norm,
-                "url": final_url or norm,
+                "url": final_url,
                 "title": final_title,
-                "host_matched": matched,
+                "host_matched": True,
                 "fallback": used_fallback,
             },
         )

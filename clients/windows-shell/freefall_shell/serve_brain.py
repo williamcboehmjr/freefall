@@ -105,7 +105,8 @@ class SmartSession(Session):
                 if hybrid_on:
                     fast_steps = HybridPlanner.try_fast_plan(t.title)
                     if fast_steps and all(s.profile in ("browser", "terminal") for s in fast_steps):
-                        orch = NocaHybridOrchestrator(runs_dir=RUNS_DIR)
+                        runs_path = Path(self.cfg.runs_dir) if getattr(self.cfg, "runs_dir", "") else RUNS_DIR
+                        orch = NocaHybridOrchestrator(runs_dir=runs_path)
                         res = await asyncio.to_thread(orch.run, t.title, steps=fast_steps)
                         if res.status == "succeeded":
                             self.remember(t, res.summary)
@@ -113,7 +114,7 @@ class SmartSession(Session):
                             record_experience_async(
                                 task=t.title,
                                 status="done",
-                                summary=res.summary,
+                                lesson=res.summary,
                                 turns=len(fast_steps),
                                 commands=len(res.evidence),
                                 duration_s=res.duration_s,
