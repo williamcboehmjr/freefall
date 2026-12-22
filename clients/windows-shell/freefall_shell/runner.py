@@ -212,7 +212,7 @@ class FreefallRunner(QObject):
 
             def _bg_decompose() -> None:
                 try:
-                    steps = decompose_task(task)
+                    steps = decompose_task(task, provider=settings.provider)
                     checklist_box["steps"] = steps
                     self.checklist_updated.emit([{"step": s, "done": False, "note": ""} for s in steps])
                     self.log_entry.emit("plan", "Checklist: " + " | ".join(steps))

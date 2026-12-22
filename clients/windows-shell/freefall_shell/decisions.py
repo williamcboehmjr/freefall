@@ -16,6 +16,7 @@ from .settings import get_gemini_api_key
 
 DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
 DECISION_MODEL = "gemini-decision-1"
+_GEMINI_429_UNTIL: float = 0.0
 
 _COMPLEXITY_BUDGETS: dict[str, int] = {
     "simple": 16,
@@ -46,9 +47,14 @@ def decide_sync(
     *,
     timeout: float = 12.0,
 ) -> dict[str, Any]:
+    global _GEMINI_429_UNTIL
+    if time.monotonic() < _GEMINI_429_UNTIL:
+        raise RuntimeError("Gemini 429 cooldown")
     payload = {"model": DECISION_MODEL, "input": input_blocks, "questions": questions}
     with httpx.Client(timeout=timeout) as client:
         resp = client.post(DECISIONS_URL, headers=_headers(), json=payload)
+    if resp.status_code == 429:
+        _GEMINI_429_UNTIL = time.monotonic() + 300.0
     if resp.status_code >= 400:
         raise RuntimeError(f"Decisions API HTTP {resp.status_code}")
     return resp.json()
@@ -60,16 +66,28 @@ async def decide_async(
     *,
     timeout: float = 12.0,
 ) -> dict[str, Any]:
+    global _GEMINI_429_UNTIL
+    if time.monotonic() < _GEMINI_429_UNTIL:
+        raise RuntimeError("Gemini 429 cooldown")
     payload = {"model": DECISION_MODEL, "input": input_blocks, "questions": questions}
     async with httpx.AsyncClient(timeout=timeout) as client:
         resp = await client.post(DECISIONS_URL, headers=_headers(), json=payload)
+    if resp.status_code == 429:
+        _GEMINI_429_UNTIL = time.monotonic() + 300.0
     if resp.status_code >= 400:
         raise RuntimeError(f"Decisions API HTTP {resp.status_code}")
     return resp.json()
 
 
-def estimate_initial_budget(task: str, jpeg: bytes | None = None) -> tuple[int, str]:
+def estimate_initial_budget(
+    task: str,
+    jpeg: bytes | None = None,
+    *,
+    skip_cloud: bool = False,
+) -> tuple[int, str]:
     """Use gemini-decision-1 to assign a dynamic initial turn budget (>= 16, <= 30)."""
+    if skip_cloud:
+        return 18, "local"
     blocks: str | list[dict[str, Any]]
     if jpeg:
         blocks = [
@@ -106,8 +124,18 @@ async def evaluate_progress(
     turns_used: int,
     budget: int,
     jpeg: bytes,
+    *,
+    skip_cloud: bool = False,
 ) -> dict[str, Any]:
     """Evaluate completion, forward progress, and dynamic budget extension via gemini-decision-1."""
+    if skip_cloud:
+        return {
+            "task_complete": 0.0,
+            "making_progress": 0.0,
+            "budget_action": "finish_and_report",
+            "confidence": 0.0,
+            "source": "local",
+        }
     hist = "; ".join(recent_actions[-8:]) or "(none)"
     blocks: list[dict[str, Any]] = [
         {

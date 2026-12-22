@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+import time
 from io import BytesIO
 from typing import Any
 
@@ -18,6 +19,7 @@ from .settings import get_gemini_api_key
 
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 VERIFY_MODEL = "gemini-3.5-flash-lite"
+_GEMINI_429_UNTIL: float = 0.0
 
 
 def capture_display_jpeg(display_index: int = 1, max_width: int = 1280, quality: int = 74) -> bytes:
@@ -30,11 +32,24 @@ def capture_display_jpeg(display_index: int = 1, max_width: int = 1280, quality:
 
 
 def _extract_json(text: str) -> Any:
-    cleaned = text.strip()
+    cleaned = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S | re.I).strip()
     fence = re.search(r"```(?:json)?\s*(.*?)```", cleaned, re.S)
     if fence:
         cleaned = fence.group(1).strip()
-    return json.loads(cleaned)
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        m_obj = re.search(r"\{.*\}", cleaned, re.S)
+        m_arr = re.search(r"\[.*\]", cleaned, re.S)
+        if m_obj and m_arr:
+            blob = m_obj.group(0) if m_obj.start() < m_arr.start() else m_arr.group(0)
+        elif m_obj:
+            blob = m_obj.group(0)
+        elif m_arr:
+            blob = m_arr.group(0)
+        else:
+            raise
+        return json.loads(blob)
 
 
 _CLOUD_VENDOR_PREFIXES = (
@@ -87,6 +102,9 @@ def _is_local_provider(provider: str) -> bool:
 
 
 def _post_gemini(payload: dict[str, Any], model: str = VERIFY_MODEL, timeout: float = 35.0) -> str:
+    global _GEMINI_429_UNTIL
+    if time.monotonic() < _GEMINI_429_UNTIL:
+        raise RuntimeError("Gemini HTTP 429 cooldown")
     api_key = get_gemini_api_key()
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY is missing from environment")
@@ -94,6 +112,8 @@ def _post_gemini(payload: dict[str, Any], model: str = VERIFY_MODEL, timeout: fl
     headers = {"x-goog-api-key": api_key, "content-type": "application/json"}
     with httpx.Client(timeout=timeout) as client:
         resp = client.post(url, headers=headers, json=payload)
+    if resp.status_code == 429:
+        _GEMINI_429_UNTIL = time.monotonic() + 300.0
     if resp.status_code >= 400:
         raise RuntimeError(f"Gemini HTTP {resp.status_code}")
     data = resp.json()
@@ -106,8 +126,42 @@ def _post_gemini(payload: dict[str, Any], model: str = VERIFY_MODEL, timeout: fl
     return "".join(parts).strip()
 
 
-def decompose_task(task: str) -> list[str]:
+def decompose_task(task: str, provider: str = "") -> list[str]:
     """Break a user request into 2-6 concrete, visually verifiable checklist steps."""
+    if _is_local_provider(provider):
+        raw_model = provider.split(":", 1)[1].strip() or "gemma4:12b"
+        local_prompt = (
+            "Break this computer-use task into 2 to 6 concise, visually verifiable checklist steps. "
+            'Return ONLY a JSON object: {"steps": ["step 1", "step 2"]}.\n\n'
+            f"Task: {task}"
+        )
+        try:
+            from .settings import get_ollama_base_url
+
+            ollama_url = f"{get_ollama_base_url()}/api/chat"
+            payload = {
+                "model": raw_model,
+                "messages": [{"role": "user", "content": local_prompt}],
+                "stream": False,
+                "think": False,
+                "format": "json",
+                "options": {"temperature": 0.1, "num_predict": 400},
+            }
+            with httpx.Client(timeout=20.0) as client:
+                resp = client.post(ollama_url, json=payload)
+            if resp.status_code < 400:
+                content = str(((resp.json().get("message") or {}).get("content")) or "").strip()
+                parsed = _extract_json(content)
+                arr = parsed.get("steps") if isinstance(parsed, dict) else parsed
+                if isinstance(arr, list):
+                    steps = [str(s).strip() for s in arr if str(s).strip()]
+                    if steps:
+                        return steps[:6]
+        except Exception:
+            pass
+        parts = [p.strip() for p in re.split(r",|\band\b|\bthen\b", task) if p.strip()]
+        return parts[:6] if parts else [task.strip()]
+
     prompt = (
         "Break this computer-use task into 2 to 6 concise, visually verifiable checklist steps. "
         "Return ONLY a JSON array of short step strings (no markdown, no explanation).\n\n"

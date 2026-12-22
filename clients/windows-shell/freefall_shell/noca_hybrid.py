@@ -33,6 +33,70 @@ Profile = Literal["browser", "terminal", "computer"]
 
 _GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 _PLANNER_MODEL = "gemini-3.5-flash-lite"
+_GEMINI_429_UNTIL: float = 0.0
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.S | re.I)
+
+
+_OLLAMA_PLAN_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "steps": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 5,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "profile": {"type": "string", "enum": ["browser", "terminal", "computer"]},
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "open_url",
+                            "search_web",
+                            "list_tabs",
+                            "switch_tab",
+                            "read_tab",
+                            "open_app",
+                            "list_dir",
+                            "read_file",
+                            "run_safe_cmd",
+                            "gui_step",
+                        ],
+                    },
+                    "url": {"type": "string"},
+                    "browser": {"type": "string"},
+                    "query": {"type": "string"},
+                    "engine": {"type": "string"},
+                    "name": {"type": "string"},
+                    "path": {"type": "string"},
+                    "cmd": {"type": "string"},
+                    "instruction": {"type": "string"},
+                    "verify": {"type": "string"},
+                },
+                "required": ["title", "profile", "action", "verify"],
+            },
+        }
+    },
+    "required": ["steps"],
+}
+
+
+def _strip_think_tags(text: str) -> str:
+    return _THINK_BLOCK_RE.sub("", text or "").strip()
+
+
+def _extract_step_list(parsed: Any) -> list[Any] | None:
+    if isinstance(parsed, list):
+        return parsed
+    if isinstance(parsed, dict):
+        for key in ("steps", "plan", "tasks"):
+            val = parsed.get(key)
+            if isinstance(val, list):
+                return val
+        if "action" in parsed:
+            return [parsed]
+    return None
 
 _CHROMIUM_APPS = {
     "chrome": "Google Chrome",
@@ -646,6 +710,8 @@ _SWITCH_TAB_RE = re.compile(
 class HybridPlanner:
     """NOCA Planner role: deterministic fast-path + JSON planner using Gemini or Ollama."""
 
+    _last_planner_source: str = "unknown"
+
     @staticmethod
     def try_fast_plan(task: str) -> list[StepSpec] | None:
         raw = str(task or "").strip()
@@ -772,9 +838,13 @@ class HybridPlanner:
                 continue
             prof = str(item.get("profile") or "computer").strip().lower()
             act = str(item.get("action") or "gui_step").strip().lower()
-            if prof not in allowed_actions or act not in allowed_actions[prof]:
+            if act == "gui_step" or prof not in allowed_actions or act not in allowed_actions[prof]:
                 prof, act = "computer", "gui_step"
-            args = item.get("args") if isinstance(item.get("args"), dict) else {}
+            args = dict(item.get("args")) if isinstance(item.get("args"), dict) else {}
+            # Lift flat schema fields emitted by Ollama constrained decoding into args
+            for key in ("url", "browser", "query", "engine", "name", "path", "cmd", "instruction"):
+                if key not in args and item.get(key):
+                    args[key] = item[key]
             if act == "gui_step" and not args.get("instruction"):
                 args = {"instruction": str(item.get("title") or fallback_task)}
             out.append(
@@ -791,14 +861,16 @@ class HybridPlanner:
 
     @classmethod
     def plan(cls, task: str, provider: str = "", ollama_base_url: str | None = None) -> list[StepSpec]:
+        global _GEMINI_429_UNTIL
         fast = cls.try_fast_plan(task)
         if fast is not None:
+            cls._last_planner_source = "fast-path"
             return fast
 
         prompt = (
             "You are the planner for a NOCA-style hybrid desktop agent.\n"
-            "Break the user's task into 1 to 5 minimal typed steps. Return ONLY a JSON array of objects:\n"
-            '[{"title":"...","profile":"browser|terminal|computer","action":"...","args":{...},"verify":"..."}]\n\n'
+            "Break the user's task into 1 to 5 minimal typed steps. Return ONLY a JSON object with a \"steps\" array:\n"
+            '{"steps":[{"title":"...","profile":"browser|terminal|computer","action":"...","args":{...},"verify":"..."}]}\n\n'
             "Allowed actions:\n"
             '- browser: open_url {"url":"https://...","browser":"Google Chrome"}, '
             'search_web {"query":"...","engine":"google","browser":"Google Chrome"}, '
@@ -814,9 +886,12 @@ class HybridPlanner:
             f"Task: {task}"
         )
 
+        prov_clean = (provider or "").strip()
+        is_ollama = prov_clean.lower().startswith("ollama:")
         raw_json: Any = None
+        source = "fallback-single-step"
         api_key = get_gemini_api_key()
-        if api_key:
+        if api_key and not is_ollama and time.monotonic() >= _GEMINI_429_UNTIL:
             try:
                 url = f"{_GEMINI_BASE_URL}/models/{_PLANNER_MODEL}:generateContent"
                 payload = {
@@ -825,53 +900,86 @@ class HybridPlanner:
                 }
                 with httpx.Client(timeout=12.0) as client:
                     resp = client.post(url, headers={"x-goog-api-key": api_key, "content-type": "application/json"}, json=payload)
-                if resp.status_code < 400:
+                if resp.status_code == 429:
+                    _GEMINI_429_UNTIL = time.monotonic() + 300.0
+                elif resp.status_code < 400:
                     parts = [
                         p.get("text", "")
                         for c in resp.json().get("candidates", [])
                         for p in c.get("content", {}).get("parts", [])
                         if p.get("text") and not p.get("thought")
                     ]
-                    text = "".join(parts).strip()
+                    text = _strip_think_tags("".join(parts))
                     text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.I | re.S).strip()
+                    parsed: Any = None
                     try:
-                        raw_json = json.loads(text)
+                        parsed = json.loads(text)
                     except json.JSONDecodeError:
+                        m_obj = re.search(r"\{.*\}", text, re.S)
                         m_arr = re.search(r"\[.*\]", text, re.S)
-                        if m_arr:
-                            raw_json = json.loads(m_arr.group(0))
+                        blob = m_obj.group(0) if m_obj else (m_arr.group(0) if m_arr else "")
+                        if blob:
+                            parsed = json.loads(blob)
+                    raw_json = _extract_step_list(parsed)
+                    if raw_json:
+                        source = "gemini"
             except Exception:
                 raw_json = None
 
         if raw_json is None:
-            # Optional local Ollama planner fallback (prefer gemma4:12b if installed rather than a pure clicker like mai-ui)
+            # Local Ollama planner (reuse active non-clicker model to avoid VRAM swapping)
             try:
                 base = get_ollama_base_url(ollama_base_url)
-                avail = list_ollama_models(base, timeout=1.0)
-                model = "gemma4:12b" if "gemma4:12b" in avail else (avail[0] if avail else "")
+                avail = list_ollama_models(base, timeout=2.0)
+                active_mod = prov_clean.split(":", 1)[1].strip() if is_ollama else ""
+                if active_mod and "mai-ui" not in active_mod.lower():
+                    model = active_mod
+                elif "ui-venus-2:9b" in avail:
+                    model = "ui-venus-2:9b"
+                elif "gemma4:12b" in avail:
+                    model = "gemma4:12b"
+                else:
+                    model = avail[0] if avail else ""
                 if model:
+                    ollama_prompt = (
+                        "Break the user's task into 1 to 5 steps in order. Do not assume any app or website is already open.\n"
+                        "Rules:\n"
+                        '- For opening a website, use profile="browser", action="open_url", url="https://...", browser="Google Chrome".\n'
+                        '- For web searches, use profile="browser", action="search_web", query="...", engine="google", browser="Google Chrome".\n'
+                        '- For opening desktop apps, use profile="terminal", action="open_app", name="...".\n'
+                        '- For clicking tabs, categories, buttons, links, scrolling, or filling forms, use profile="computer", action="gui_step", instruction="...".\n'
+                        "- Break multi-click navigation into separate atomic gui_step items (e.g. first click the category tab, then click the first article).\n\n"
+                        f"Task: {task}"
+                    )
                     payload = {
                         "model": model,
-                        "messages": [{"role": "user", "content": prompt}],
+                        "messages": [{"role": "user", "content": ollama_prompt}],
                         "stream": False,
                         "think": False,
-                        "format": "json",
-                        "options": {"temperature": 0.0, "num_predict": 400},
+                        "format": _OLLAMA_PLAN_SCHEMA,
+                        "options": {"temperature": 0.0, "num_predict": 500},
                     }
-                    with httpx.Client(timeout=20.0) as client:
+                    with httpx.Client(timeout=30.0) as client:
                         resp = client.post(f"{base}/api/chat", json=payload)
                     if resp.status_code < 400:
-                        txt = str(((resp.json().get("message") or {}).get("content")) or "").strip()
+                        txt = _strip_think_tags(str(((resp.json().get("message") or {}).get("content")) or ""))
+                        txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.I | re.S).strip()
+                        parsed = None
                         try:
                             parsed = json.loads(txt)
                         except json.JSONDecodeError:
+                            m_obj = re.search(r"\{.*\}", txt, re.S)
                             m_arr = re.search(r"\[.*\]", txt, re.S)
-                            parsed = json.loads(m_arr.group(0)) if m_arr else None
-                        if parsed is not None:
-                            raw_json = parsed if isinstance(parsed, list) else parsed.get("steps")
+                            blob = m_obj.group(0) if m_obj else (m_arr.group(0) if m_arr else "")
+                            if blob:
+                                parsed = json.loads(blob)
+                        raw_json = _extract_step_list(parsed)
+                        if raw_json:
+                            source = f"ollama:{model}"
             except Exception:
                 raw_json = None
 
+        cls._last_planner_source = source
         return cls._validate_steps(raw_json, task)
 
 
@@ -911,13 +1019,13 @@ class NocaHybridOrchestrator:
                 return self.terminal.run_safe_cmd(step.id, str(step.args.get("cmd") or ""))
         return StepEvidence(step.id, step.profile, False, f"Unsupported {step.profile}:{step.action}", {})
 
-    def _write_trace(self, task: str, result: HybridResult) -> str:
+    def _write_trace(self, task: str, result: HybridResult, planner_source: str = "unknown") -> str:
         try:
             self.runs_dir.mkdir(parents=True, exist_ok=True)
             ts = time.strftime("%Y%m%d-%H%M%S")
             path = self.runs_dir / f"hybrid-{ts}-{uuid.uuid4().hex[:6]}.jsonl"
             lines = [
-                json.dumps({"kind": "hybrid.start", "task": task, "steps": [asdict(s) for s in result.steps]}),
+                json.dumps({"kind": "hybrid.start", "task": task, "planner": planner_source, "steps": [asdict(s) for s in result.steps]}),
                 *[json.dumps({"kind": "hybrid.evidence", **asdict(e)}) for e in result.evidence],
                 json.dumps({"kind": "hybrid.done", "status": result.status, "summary": result.summary, "duration_s": round(result.duration_s, 3)}),
             ]
@@ -944,13 +1052,18 @@ class NocaHybridOrchestrator:
         set_state = on_state or (lambda _s: None)
         cancelled = cancel_fn or (lambda: False)
 
-        plan = steps if steps is not None else HybridPlanner.plan(task, provider=provider, ollama_base_url=ollama_base_url)
+        if steps is not None:
+            plan = steps
+            planner_src = "explicit"
+        else:
+            plan = HybridPlanner.plan(task, provider=provider, ollama_base_url=ollama_base_url)
+            planner_src = HybridPlanner._last_planner_source
         ledger = CompactStepLedger()
         evidences: list[StepEvidence] = []
         checklist_items = [{"step": f"[{s.profile}] {s.title}", "done": False, "note": ""} for s in plan]
         if on_checklist:
             on_checklist(list(checklist_items))
-        log("plan", "Hybrid plan: " + " | ".join(f"[{s.profile}:{s.action}] {s.title}" for s in plan))
+        log("plan", f"Hybrid plan ({planner_src}): " + " | ".join(f"[{s.profile}:{s.action}] {s.title}" for s in plan))
 
         status: Literal["succeeded", "failed", "stopped"] = "succeeded"
         for idx, step in enumerate(plan):
@@ -1002,6 +1115,6 @@ class NocaHybridOrchestrator:
             summary = "No steps executed."
 
         result = HybridResult(status=status, summary=summary, steps=plan, evidence=evidences, duration_s=dt)
-        result.log_path = self._write_trace(task, result)
+        result.log_path = self._write_trace(task, result, planner_source=planner_src)
         set_state("idle")
         return result

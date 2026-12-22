@@ -35,12 +35,18 @@ from .win_open import (
 
 _HARD_MAX_TURNS = 36
 _CLICK_TWO_NUMS = re.compile(r"^click\s+(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$|^click\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)$", re.I)
-_CLICK_PARENS = re.compile(r"^click\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)$", re.I)
+_CLICK_PARENS = re.compile(r"^(?:left_)?click\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)$", re.I)
+_CLICK_KW = re.compile(r"^(?:left_)?click\(\s*x\s*=\s*(-?\d+(?:\.\d+)?)\s*,\s*y\s*=\s*(-?\d+(?:\.\d+)?)\s*\)$", re.I)
+_CLICK_POINT_KW = re.compile(
+    r"^(?:left_)?click\(\s*(?:point|coordinate|start_box)\s*=\s*[\[\(]\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*[\]\)]\s*\)$",
+    re.I,
+)
 _CLICK_BBOX = re.compile(
     r"^click\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]$"
     r"|^click\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)$",
     re.I,
 )
+_THINK_INLINE_RE = re.compile(r"<think>.*?</think>", re.S | re.I)
 _OPEN_UNQUOTED = re.compile(r"^open\s+(?![\"'#])(.+)$", re.I)
 _QUERY_TASK_RE = re.compile(
     r"\b(check|report|status|what|which|who|when|where|how\s+much|how\s+many|order|notifications?|find|tell\s+me|quote|verify)\b|\?",
@@ -112,6 +118,12 @@ def repair_line(line: str) -> tuple[str, bool]:
         cy = round((vals[1] + vals[3]) / 2.0)
         return f"click {cx} {cy} left", True
 
+    if m := _CLICK_POINT_KW.match(clean):
+        return f"click {m.group(1)} {m.group(2)} left", True
+
+    if m := _CLICK_KW.match(clean):
+        return f"click {m.group(1)} {m.group(2)} left", True
+
     if m := _CLICK_PARENS.match(clean):
         return f"click {m.group(1)} {m.group(2)} left", True
 
@@ -151,11 +163,31 @@ def _has_closing_quote(text: str) -> bool:
 
 
 class RepairingLineParser(LineParser):
-    """LineParser that repairs trivial omissions before strict grammar validation."""
+    """LineParser that repairs trivial omissions and strips <think> blocks before validation."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._in_think = False
 
     def _line(self, line: str) -> list[Parsed]:
-        repaired, changed = repair_line(line)
-        return super()._line(repaired if changed else line)
+        cleaned = _THINK_INLINE_RE.sub("", line)
+        low = cleaned.lower()
+        if self._in_think:
+            if "</think>" in low:
+                self._in_think = False
+                cleaned = re.split(r"</think>", cleaned, maxsplit=1, flags=re.I)[1]
+                if not cleaned.strip():
+                    return []
+            else:
+                return []
+        if "<think>" in low:
+            before, _after = re.split(r"<think>", cleaned, maxsplit=1, flags=re.I)
+            self._in_think = True
+            cleaned = before
+            if not cleaned.strip():
+                return []
+        repaired, changed = repair_line(cleaned)
+        return super()._line(repaired if changed else cleaned)
 
 
 # Upgrade Brain's module-level parser cleanly in memory (install dir remains untouched).
@@ -593,11 +625,14 @@ class SmartBrainMixin:
                 f'LOCAL MODEL RULE: Output ONE action per turn (e.g. one click, or one type) so Freefall captures a fresh screenshot after each action. Once the requested app or website is visibly open on screen, IMMEDIATELY output `done "<what you see>"` on the next turn — never repeat open/{mod}+t/type.'
             )
 
-        # Dynamic initial budget via Gemini Decisions API (floor 16)
-        init_budget, complexity = await asyncio.to_thread(estimate_initial_budget, task, first.jpeg)
+        # Dynamic initial budget via Gemini Decisions API (skip when running local Ollama)
+        prov_spec = f"{getattr(self.provider, 'vendor', '')}:{getattr(self.provider, 'model', '')}".strip(":")
+        init_budget, complexity = await asyncio.to_thread(
+            estimate_initial_budget, task, first.jpeg, skip_cloud=is_ollama
+        )
         self.cfg.max_turns = max(int(self.cfg.max_turns), init_budget, 16)
         self._log("budget_init", budget=self.cfg.max_turns, complexity=complexity)
-        self.print(f"budget: {self.cfg.max_turns} turns ({complexity} via gemini-decision-1)")
+        self.print(f"budget: {self.cfg.max_turns} turns ({complexity})")
 
         result = RunResult("max_turns")
         turn = 0
@@ -605,10 +640,12 @@ class SmartBrainMixin:
             if turn >= self.cfg.max_turns:
                 cur = self.ring.newest()
                 if cur is not None and not self.cfg.dry_run:
-                    prog = await evaluate_progress(task, self.confirmed, turn, self.cfg.max_turns, cur.jpeg)
-                    self._log("decision", backend="gemini-decision-1", turn=turn, **prog)
+                    prog = await evaluate_progress(
+                        task, self.confirmed, turn, self.cfg.max_turns, cur.jpeg, skip_cloud=is_ollama
+                    )
+                    self._log("decision", backend=prog.get("source", "local"), turn=turn, **prog)
                     if prog["task_complete"] >= 0.75:
-                        ans = await asyncio.to_thread(extract_screen_answer, task, cur.jpeg, self.confirmed)
+                        ans = await asyncio.to_thread(extract_screen_answer, task, cur.jpeg, self.confirmed, prov_spec)
                         if ans.get("answered") and ans.get("quoted_answer"):
                             result.status = "done"
                             result.summary = ans["quoted_answer"]

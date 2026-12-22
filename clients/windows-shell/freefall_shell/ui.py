@@ -802,7 +802,7 @@ class FreefallPanel(QWidget):
         self._model_btn = QPushButton("Hydrogen ▾")
         self._model_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._model_btn.setFixedHeight(24)
-        self._model_btn.setMaximumWidth(155)
+        self._model_btn.setMaximumWidth(180)
         self._model_btn.setToolTip("Switch planner / vision model (Gemini or installed Ollama models)")
         self._model_btn.clicked.connect(self._show_model_menu)
 
@@ -1049,7 +1049,7 @@ class FreefallPanel(QWidget):
         self._ollama_base_url = (url or "").strip()
 
     @staticmethod
-    def _format_model_label(provider: str) -> str:
+    def _format_model_label(provider: str, *, compact: bool = False) -> str:
         clean = (provider or "").strip()
         for label, spec in FreefallPanel._MODELS:
             if spec == clean:
@@ -1058,7 +1058,7 @@ class FreefallPanel(QWidget):
         if low.startswith("ollama:"):
             raw = clean.split(":", 1)[1].strip()
             base = raw.rsplit("/", 1)[-1]
-            return f"{base} (Local)"
+            return base if compact else f"{base} (Local)"
         short = clean.split(":", 1)[-1].removeprefix("gemini-")[:14]
         return short or "Custom"
 
@@ -1105,7 +1105,7 @@ class FreefallPanel(QWidget):
             if spec == self._active_provider:
                 self._model_idx = idx
                 break
-        self._model_btn.setText(f"{self._format_model_label(self._active_provider)} ▾")
+        self._model_btn.setText(f"{self._format_model_label(self._active_provider, compact=True)} ▾")
 
     def _on_play_click(self) -> None:
         if self._state == "paused":
@@ -1758,8 +1758,9 @@ class ScreenCalloutCard(QWidget):
         self._body.setText(_format_callout_html(self._full_text))
         self.adjustSize()
         self._body.setMinimumHeight(self._body.sizeHint().height())
-        card_w = self.width()
-        card_h = max(100, self.sizeHint().height())
+        self.adjustSize()
+        card_w = max(self.width(), self.sizeHint().width())
+        card_h = max(100, self.sizeHint().height(), self.height())
 
         if anchor_near_window:
             _, _, wrect, fdisp = foreground_window_rect()

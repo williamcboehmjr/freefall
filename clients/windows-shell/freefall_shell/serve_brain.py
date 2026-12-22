@@ -21,17 +21,24 @@ from freefall.server.session import Session, failure_message, history_hint, log,
 
 from .decisions import GeminiDecider
 from .memory import record_experience_async
-from .noca_hybrid import HybridPlanner, NocaHybridOrchestrator
+from .noca_hybrid import CompactStepLedger, HybridPlanner, NocaHybridOrchestrator
 from .settings import FREEFALL_TOML_PATH, RUNS_DIR, apply_ollama_env, get_gemini_api_key, load_settings
 from .smart_brain import SmartSessionBrain
+from freefall.decide.local import LocalDecider
 
 
 class SmartSession(Session):
-    """Session subclass using SmartSessionBrain, GeminiDecider, and full summary reporting."""
+    """Session subclass using SmartSessionBrain, local/Gemini decider, and full summary reporting."""
 
     def brain(self, provider=None, decider=None, planning=False, model=None):
         cfg = self.cfg
-        decision = GeminiDecider() if model is None else GeminiDecider()
+        active_spec = provider or cfg.provider
+        if decider is not None:
+            decision = decider
+        elif str(active_spec or "").strip().lower().startswith("ollama:"):
+            decision = LocalDecider()
+        else:
+            decision = GeminiDecider()
         from freefall.server.dispatch import WireSink
         from freefall.app_notes import AppNotes
         import json
@@ -96,18 +103,28 @@ class SmartSession(Session):
         try:
             await self.publish_tasks()
             await self.label("Thinking")
-            # NOCA Hybrid fast-path: handle clean deterministic browser/terminal tasks (e.g. open chrome + URL, list/switch tabs)
+            # NOCA Hybrid pipeline: plan with fast-path / active Ollama / Gemini and run deterministic steps before VLM computer steps
             if routine is None:
                 try:
-                    hybrid_on = bool(getattr(load_settings(), "hybrid_mode", True))
+                    cur_settings = load_settings()
+                    hybrid_on = bool(getattr(cur_settings, "hybrid_mode", True))
+                    ollama_url = getattr(cur_settings, "ollama_base_url", None)
                 except Exception:
                     hybrid_on = True
+                    ollama_url = None
                 if hybrid_on:
-                    fast_steps = HybridPlanner.try_fast_plan(t.title)
-                    if fast_steps and all(s.profile in ("browser", "terminal") for s in fast_steps):
+                    active_provider = (
+                        f"{getattr(b.provider, 'vendor', '')}:{getattr(b.provider, 'model', '')}".strip(":")
+                        or self.cfg.provider
+                    )
+                    planned_steps = await asyncio.to_thread(
+                        HybridPlanner.plan, t.title, active_provider, ollama_url
+                    )
+                    planner_src = HybridPlanner._last_planner_source
+                    if planned_steps and all(s.profile in ("browser", "terminal") for s in planned_steps):
                         runs_path = Path(self.cfg.runs_dir) if getattr(self.cfg, "runs_dir", "") else RUNS_DIR
                         orch = NocaHybridOrchestrator(runs_dir=runs_path)
-                        res = await asyncio.to_thread(orch.run, t.title, steps=fast_steps)
+                        res = await asyncio.to_thread(orch.run, t.title, steps=planned_steps)
                         if res.status == "succeeded":
                             self.remember(t, res.summary)
                             self.tasks.note(res.summary, t.id)
@@ -115,20 +132,107 @@ class SmartSession(Session):
                                 task=t.title,
                                 status="done",
                                 lesson=res.summary,
-                                turns=len(fast_steps),
+                                turns=len(planned_steps),
                                 commands=len(res.evidence),
                                 duration_s=res.duration_s,
                                 worked=[f"{e.profile}: {e.summary}" for e in res.evidence if e.ok],
                                 failed=[],
                                 source="mcp-hybrid",
                             )
-                            log(f"task {t.id} hybrid done ({res.duration_s:.2f}s): {res.summary}")
+                            log(f"task {t.id} hybrid done ({planner_src}, {res.duration_s:.2f}s): {res.summary}")
                             self.tasks.done(t.id)
                             self.current = None
                             await self.publish_tasks()
                             await self.label("Listening")
                             return
-                        log(f"task {t.id} hybrid fast-path incomplete ({res.summary}); falling back to SmartSessionBrain")
+                        log(f"task {t.id} hybrid plan incomplete ({res.summary}); falling back to SmartSessionBrain")
+                    elif planned_steps and planned_steps[0].profile in ("browser", "terminal"):
+                        runs_path = Path(self.cfg.runs_dir) if getattr(self.cfg, "runs_dir", "") else RUNS_DIR
+                        orch = NocaHybridOrchestrator(runs_dir=runs_path)
+                        ledger = CompactStepLedger()
+                        worked: list[str] = []
+                        failed: list[str] = []
+                        last_summary = ""
+                        last_status = "done"
+                        total_cmds = 0
+                        t0_h = asyncio.get_running_loop().time()
+                        log(
+                            f"task {t.id} hybrid split ({planner_src}): "
+                            + " | ".join(f"[{s.profile}:{s.action}] {s.title}" for s in planned_steps)
+                        )
+                        async with asyncio.timeout(self.cfg.max_seconds):
+                            for step_idx, step in enumerate(planned_steps):
+                                if step.profile in ("browser", "terminal"):
+                                    ev = await asyncio.to_thread(orch._execute_profile, step)
+                                    ledger.add(step, ev)
+                                    total_cmds += 1
+                                    if ev.ok:
+                                        worked.append(f"{ev.profile}: {ev.summary}")
+                                        last_summary = ev.summary
+                                        log(f"task {t.id} step {step.id} [{step.profile}] ok: {ev.summary}")
+                                        continue
+                                    log(f"task {t.id} step {step.id} [{step.profile}] failed ({ev.summary}); falling back to computer step")
+                                    step_instr = step.title
+                                else:
+                                    step_instr = str(step.args.get("instruction") or step.title)
+
+                                ledger_txt = ledger.render()
+                                step_prompt = (f"{ledger_txt}\n\n" if ledger_txt else "") + (
+                                    f"Current step ({step_idx + 1}/{len(planned_steps)}): {step_instr}\n"
+                                    "Complete ONLY this step on screen and call `done` once it is visibly complete."
+                                )
+                                step_brain = self.brain(provider=active_provider, planning=True)
+                                await self.fresh()
+                                self.planning = step_brain
+                                try:
+                                    s_res = await step_brain.run(step_prompt)
+                                finally:
+                                    self.planning = None
+                                total_cmds += int(getattr(s_res, "commands", 0) or 0)
+                                s_said = " ".join(step_brain.said[-2:])
+                                s_summary = s_res.summary or s_said or s_res.status
+                                from .noca_hybrid import StepEvidence
+
+                                ev_c = StepEvidence(step.id, "computer", s_res.status == "done", s_summary, {})
+                                ledger.add(step, ev_c)
+                                last_summary = s_summary
+                                last_status = s_res.status
+                                if s_res.status == "done":
+                                    worked.append(f"computer: {s_summary}")
+                                    log(f"task {t.id} step {step.id} [computer] done: {s_summary}")
+                                else:
+                                    failed.append(f"computer: {s_summary}")
+                                    log(f"task {t.id} step {step.id} [computer] {s_res.status}: {s_summary}")
+                                    break
+
+                        dur_h = asyncio.get_running_loop().time() - t0_h
+                        outcome = last_summary or last_status
+                        if last_status != "done":
+                            outcome = f"not finished ({last_status}); {outcome}" if outcome != last_status else f"not finished ({last_status})"
+                        self.remember(t, outcome)
+                        if last_status in ("done", "asked"):
+                            self.tasks.note(last_summary or last_status, t.id)
+                        else:
+                            msg = last_summary or last_status
+                            self.tasks.note(msg, t.id)
+                            self.stopped.add(t.id)
+                            await self.emit("error", code=last_status, message=msg)
+                        record_experience_async(
+                            task=t.title,
+                            status=last_status,
+                            lesson=outcome,
+                            turns=len(planned_steps),
+                            commands=total_cmds,
+                            duration_s=dur_h,
+                            worked=worked,
+                            failed=failed,
+                            source="mcp-hybrid-split",
+                        )
+                        self.tasks.done(t.id)
+                        self.current = None
+                        await self.publish_tasks()
+                        await self.label("Listening")
+                        return
             async with asyncio.timeout(self.cfg.max_seconds):
                 await self.fresh()
                 self.planning = b
@@ -183,13 +287,14 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Hardened Freefall Brain Server")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8765)
-    p.add_argument("--provider", default="gemini:gemini-4-hydrogen")
+    p.add_argument("--provider", default="")
     p.add_argument("--config", default=str(FREEFALL_TOML_PATH) if FREEFALL_TOML_PATH.is_file() else "")
     p.add_argument("--runs-dir", default=str(RUNS_DIR))
     args = p.parse_args(argv)
 
     cfg = load_config(Path(args.config)) if args.config else Config()
-    cfg.provider = args.provider or "gemini:gemini-4-hydrogen"
+    saved_provider = (getattr(load_settings(), "provider", "") or "").strip()
+    cfg.provider = args.provider or saved_provider or cfg.provider or "gemini:gemini-4-hydrogen"
     cfg.max_turns = max(16, int(cfg.max_turns))
     cfg.max_tokens = max(2048, int(cfg.max_tokens))
     cfg.max_edge = min(1024, int(cfg.max_edge or 1024))

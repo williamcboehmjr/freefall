@@ -522,7 +522,7 @@ def choose_callout_anchor(
         return max(mon_l + 16, min(int(val), hi))
 
     def _clamp_y(val: int) -> int:
-        hi = max(mon_t + 16, mon_b - card_h - 54)
+        hi = max(mon_t + 16, mon_b - card_h - 116)
         return max(mon_t + 36, min(int(val), hi))
 
     pointer_xy: tuple[float, float] | None = None
@@ -536,7 +536,7 @@ def choose_callout_anchor(
     else:
         # Predictable bottom-center HUD zone above the Dock (never covers tabs, address bar, or side panel)
         px = mon_l + (mon_w - card_w) // 2
-        py = mon_b - card_h - 68
+        py = mon_b - card_h - 118
         pointer_xy = None
 
     return _clamp_x(px), _clamp_y(py), pointer_xy
