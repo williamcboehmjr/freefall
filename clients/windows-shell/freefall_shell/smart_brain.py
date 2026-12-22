@@ -108,8 +108,14 @@ def repair_line(line: str) -> tuple[str, bool]:
     if not s or s.startswith("```"):
         return line, False
 
+    # Strip XML/tool wrapper tags emitted by local VLMs (e.g. <action>wait 3000</action>)
+    stripped_tags = re.sub(r"</?(?:action|tool_code|command|cmd)\s*>", "", s, flags=re.I).strip()
+    tags_changed = stripped_tags != s
+    if not stripped_tags:
+        return line, False
+
     # Preserve leading bullet/numbering/backtick gently when matching
-    clean = re.sub(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)", "", s).rstrip("`").strip()
+    clean = re.sub(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)", "", stripped_tags).rstrip("`").strip()
     low = clean.lower()
 
     if m := _CLICK_BBOX.match(clean):
@@ -146,6 +152,9 @@ def repair_line(line: str) -> tuple[str, bool]:
         t = tail.strip()
         if t.startswith('"') and not _has_closing_quote(t):
             return f"{verb.lower()} {t}\"", True
+
+    if tags_changed:
+        return clean, True
 
     return line, False
 
@@ -639,7 +648,8 @@ class SmartBrainMixin:
                 "Freefall automatically scales 0..1000 to the exact active display resolution (RDP, Chrome Remote Desktop, macOS Retina, or multi-monitor).\n"
                 f'BROWSER & URLS: To open any website, write `open "https://example.com"` directly — never click the address bar. '
                 f'If typing a URL in an existing browser, use `press {mod}+l`, `type "..."`, `press return`, `wait 2000` (never click after {mod}+t or {mod}+l).\n'
-                f'LOCAL MODEL RULE: Output ONE action per turn (e.g. one click, or one type) so Freefall captures a fresh screenshot after each action. Once the requested app or website is visibly open on screen, IMMEDIATELY output `done "<what you see>"` on the next turn — never repeat open/{mod}+t/type.'
+                f'LOCAL MODEL RULE: Output ONE action per turn (e.g. one click, or one type) so Freefall captures a fresh screenshot after each action. '
+                f'Once the requested app, website, or clicked article is visibly open on screen — even if clicking a link opened a different domain or news site — IMMEDIATELY output `done "<what you see>"` on the next turn; NEVER re-open the previous page or repeat open/{mod}+t/type.'
             )
 
         # Dynamic initial budget via Gemini Decisions API (skip when running local Ollama)
