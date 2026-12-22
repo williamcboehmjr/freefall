@@ -944,11 +944,11 @@ class HybridPlanner:
                     ollama_prompt = (
                         "Break the user's task into 1 to 5 steps in order. Do not assume any app or website is already open.\n"
                         "Rules:\n"
-                        '- For opening a website, use profile="browser", action="open_url", url="https://...", browser="Google Chrome".\n'
-                        '- For web searches, use profile="browser", action="search_web", query="...", engine="google", browser="Google Chrome".\n'
+                        '- For a known website or Wikipedia page (e.g. "wikipedia for cats" -> "https://en.wikipedia.org/wiki/Cat", "google news" -> "https://news.google.com"), use profile="browser", action="open_url", url="https://...", browser="Google Chrome".\n'
+                        '- Use profile="browser", action="search_web" ONLY when the user explicitly asks to search Google/YouTube/etc.\n'
                         '- For opening desktop apps, use profile="terminal", action="open_app", name="...".\n'
-                        '- For clicking tabs, categories, buttons, links, scrolling, or filling forms, use profile="computer", action="gui_step", instruction="...".\n'
-                        "- Break multi-click navigation into separate atomic gui_step items (e.g. first click the category tab, then click the first article).\n\n"
+                        '- For clicking, downloading/saving images, scrolling, or filling forms on a page, ALWAYS add a profile="computer", action="gui_step", instruction="..." step.\n'
+                        "- Break multi-click navigation into separate atomic gui_step items.\n\n"
                         f"Task: {task}"
                     )
                     payload = {

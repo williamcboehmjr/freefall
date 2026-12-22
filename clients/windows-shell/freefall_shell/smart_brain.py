@@ -256,7 +256,7 @@ class OllamaPointer:
         low = instruction.lower()
         if "double" in low:
             line = f"double {x} {y}"
-        elif "right" in low and "click" in low:
+        elif "right" in low or "context" in low:
             line = f"click {x} {y} right"
         else:
             line = f"click {x} {y} left"
@@ -697,12 +697,22 @@ class SmartBrainMixin:
         )
         if str(getattr(self.provider, "vendor", "")).lower() == "ollama":
             mod = "cmd" if sys.platform == "darwin" else "ctrl"
-            self.hints.append(
-                'LOCAL FAST MODE: Output ONLY ONE command line per turn (no thoughts/prose). '
-                'Use 0..1000 coordinates (0 0 top-left, 1000 1000 bottom-right). '
-                f'Use `open "https://..."` for URLs (never click address bar). '
-                'If the requested app, site, or clicked article is already visibly open (even on another domain), output `done "<title>"` immediately.'
-            )
+            if getattr(self, "pointer", None) is not None:
+                self.hints.append(
+                    'LOCAL 2-MODEL FAST MODE (Planner -> Clicker): Output ONLY ONE command line per turn. '
+                    'ZERO prose, ZERO thoughts, ZERO mid-task `say`/`note` chatter — stay silent until `done "<brief result>"` or a genuine blocker question. '
+                    'For EVERY mouse click, use `point "Click <exact visible element>"` (or `point "Right click <element>"` / `point "Double click <element>"`) — NEVER guess raw X Y coordinates. '
+                    f'Use `open "https://..."` for URLs, `type "..."` and `press ...` for keyboard. '
+                    'Once the requested result is visibly complete on screen, IMMEDIATELY output `done "<brief result>"`.'
+                )
+            else:
+                self.hints.append(
+                    'LOCAL FAST MODE: Output ONLY ONE command line per turn. '
+                    'ZERO prose, ZERO thoughts, ZERO mid-task `say`/`note` chatter — stay silent until `done "<brief result>"` or a genuine blocker question. '
+                    'Use 0..1000 coordinates (0 0 top-left, 1000 1000 bottom-right). '
+                    f'Use `open "https://..."` for URLs (never click address bar). '
+                    'If the requested app, site, or clicked article is already visibly open (even on another domain), output `done "<brief result>"` immediately.'
+                )
 
         # Dynamic initial budget via Gemini Decisions API (skip when running local Ollama)
         prov_spec = f"{getattr(self.provider, 'vendor', '')}:{getattr(self.provider, 'model', '')}".strip(":")
