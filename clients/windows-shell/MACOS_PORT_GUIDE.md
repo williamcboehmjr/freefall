@@ -53,7 +53,9 @@ This document summarizes the cross-platform and Windows Shell (`clients/windows-
   - **No continuation retry after `stopped` / `stuck`:** Never spawn pass 2/3 when the user stopped the run or the loop breaker halted it.
   - **Mouse-takeover auto-stop:** Pause/stop cleanly when the user takes over the mouse during a live run.
   - **Minimalist transport controls:** Compact vector Play (`#22C55E`), Pause (`#EAB308`), and Stop (`#EF4444`) buttons next to the manual command input.
-  - **Top-center HUD callout card:** Anchor general answers/speech predictably at top-center of the active display (`y = mon_t + 22`, no stray arrow) and only offset near an element with a pointer arrow when an explicit `target_xy` is supplied. Strip internal prefixes (`done after N turn(s), M command(s):`).
+  - **Ignore Freefall UI & concise verifier fields:** Both `verify_completion` and `extract_screen_answer` ignore Freefall's own panel/overlay on the right and cap fields to concise phrases (<15 words); `extract_partial_report` trims to a single sentence.
+  - **Post-URL auto-settle (`1.5s`):** After `open "<url>"` or `press return` following a typed URL, sleep `1.5s` and nudge the model to output `done "Opened <site>"` instead of clicking randomly before the page finishes loading.
+  - **Bottom-center HUD callout card & smart gating:** Anchor general answers/speech predictably at **bottom-center above the Dock/taskbar** (`y = mon_b - card_h - 68`, no stray arrow) and only offset near an element with a pointer arrow when an explicit `target_xy` is supplied. Only show a **sticky** callout for question/check tasks; suppress callouts on user-stopped runs and completed action tasks; show a brief non-sticky toast (<= 160 chars) for incomplete/stuck action runs. Strip internal prefixes (`done after N turn(s), M command(s):`).
 
 ## Recommended Single Local Model Setup (16 GB VRAM / Unified Memory)
 - **GUI Clicking & Vision (`ollama`):** `ollama pull Maternion/mai-ui:8b` (best pure UI grounding at 8B) or `ollama pull qwen3.5:9b` (strongest all-in-one planner + vision + chat).

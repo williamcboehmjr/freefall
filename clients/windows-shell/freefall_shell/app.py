@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -651,13 +652,35 @@ class FreefallShell(QObject):
         display_msg = (summary or "").strip()
         if not display_msg and missing:
             display_msg = "Incomplete steps: " + "; ".join(str(m) for m in missing[:3])
-        if display_msg:
-            self._show_screen_callout(
-                display_msg,
-                kind="answer" if complete else "question",
-                options=["Got it"],
-                sticky=True,
+        is_user_stopped = bool(self._killed) or display_msg.lower().startswith(("stopped", "killed"))
+        task_text = (self._status_snapshot.get("transcript", "") or self.panel._tx_lbl.text() or "").strip()
+        is_question_task = (
+            "?" in task_text
+            or "?" in display_msg
+            or bool(
+                re.search(
+                    r"\b(check|report|status|what|which|who|when|where|how\s+much|how\s+many|order|notifications?|find|tell\s+me|quote|verify)\b",
+                    task_text,
+                    re.I,
+                )
             )
+        )
+        if display_msg and not is_user_stopped:
+            if is_question_task:
+                self._show_screen_callout(
+                    display_msg,
+                    kind="answer" if complete else "question",
+                    options=["Got it"],
+                    sticky=True,
+                )
+            elif not complete:
+                short_msg = display_msg if len(display_msg) <= 160 else display_msg[:157].rsplit(" ", 1)[0] + "…"
+                self._show_screen_callout(
+                    short_msg,
+                    kind="question",
+                    options=None,
+                    sticky=False,
+                )
 
         if self.live.is_live:
             self.live.notify_delegate_finished(summary)

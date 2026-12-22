@@ -212,6 +212,7 @@ class SmartBrainMixin:
         self._retried_zero = False
         self._last_turn_sig: tuple[str, ...] = ()
         self._turn_repeat_streak = 0
+        self._navigated_url = False
         if not hasattr(self, "_pause_file"):
             self._pause_file = None
 
@@ -322,15 +323,42 @@ class SmartBrainMixin:
         if timing.extra.get("verdict") == "allow" and not timing.extra.get("error"):
             if cmd.verb == "open":
                 app_raw = str(cmd.args.get("text") or "").strip()
-                self._last_opened_app = "" if _normalize_url_target(app_raw) is not None else app_raw.lower()
+                is_open_url = _normalize_url_target(app_raw) is not None
+                self._last_opened_app = "" if is_open_url else app_raw.lower()
                 self._last_click_xy = None
                 self._last_click_jpeg = None
                 self._dup_click_streak = 0
+                if is_open_url:
+                    await asyncio.sleep(1.5)
+                    self._navigated_url = False
+                    self.feedback.append(
+                        'Page navigated. Look at the loaded page now — if the requested website is visibly open, output `done "Opened <site>"` immediately; do NOT click randomly.'
+                    )
             elif cmd.verb == "click" and "x" in cmd.args:
                 self._last_click_xy = (int(cmd.args["x"]), int(cmd.args["y"]))
                 self._last_click_jpeg = frame.jpeg
                 self._dup_click_streak = 0
-            elif cmd.verb in {"double", "drag", "type", "press", "scroll"}:
+            elif cmd.verb == "type":
+                typed = str(cmd.args.get("text") or "").strip()
+                if _normalize_url_target(typed) is not None:
+                    self._navigated_url = True
+                self._last_opened_app = ""
+                self._last_click_xy = None
+                self._last_click_jpeg = None
+                self._dup_click_streak = 0
+            elif cmd.verb == "press":
+                keys_raw = str(cmd.args.get("key") or " ".join(cmd.args.get("keys") or [])).lower()
+                if self._navigated_url and ("return" in keys_raw or "enter" in keys_raw):
+                    await asyncio.sleep(1.5)
+                    self._navigated_url = False
+                    self.feedback.append(
+                        'Page navigated. Look at the loaded page now — if the requested website is visibly open, output `done "Opened <site>"` immediately; do NOT click randomly.'
+                    )
+                self._last_opened_app = ""
+                self._last_click_xy = None
+                self._last_click_jpeg = None
+                self._dup_click_streak = 0
+            elif cmd.verb in {"double", "drag", "scroll"}:
                 self._last_opened_app = ""
                 self._last_click_xy = None
                 self._last_click_jpeg = None

@@ -235,12 +235,12 @@ def choose_callout_anchor(
     mon_b = mon_t + int(round(disp.height_pt))
 
     def _clamp_x(val: int) -> int:
-        hi = max(mon_l + 12, mon_r - card_w - 12)
-        return max(mon_l + 12, min(int(val), hi))
+        hi = max(mon_l + 16, mon_r - card_w - 16)
+        return max(mon_l + 16, min(int(val), hi))
 
     def _clamp_y(val: int) -> int:
-        hi = max(mon_t + 12, mon_b - card_h - 48)
-        return max(mon_t + 12, min(int(val), hi))
+        hi = max(mon_t + 16, mon_b - card_h - 54)
+        return max(mon_t + 16, min(int(val), hi))
 
     pointer_xy: tuple[float, float] | None = None
     if target_xy is not None:
@@ -251,9 +251,9 @@ def choose_callout_anchor(
         py = int(round(ty - 32.0))
         pointer_xy = (tx, ty)
     else:
-        # Predictable, non-random top-center HUD zone ("Dynamic Island / Spotlight" position)
+        # Predictable bottom-center HUD zone above the taskbar/dock (never covers tabs, address bar, or side panel)
         px = mon_l + (mon_w - card_w) // 2
-        py = mon_t + 22
+        py = mon_b - card_h - 68
         pointer_xy = None
 
     return _clamp_x(px), _clamp_y(py), pointer_xy

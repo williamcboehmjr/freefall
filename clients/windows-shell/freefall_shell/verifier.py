@@ -154,7 +154,9 @@ def verify_completion(task: str, checklist: list[str], jpeg_bytes: bytes, provid
         "mark that step done=false. If headings were requested, verify visible headings. "
         "If wiping old content was requested, verify old unrelated content is gone. "
         "If the task asks to check/report a value, order, status, or page info, mark done=true ONLY if "
-        "that exact information is visibly shown on the screen, and quote it verbatim in quoted_answer.\n\n"
+        "that exact information is visibly shown on the screen, and quote it verbatim in quoted_answer.\n"
+        "IGNORE any Freefall control panel, Live Log, or overlay on the right side of the screen — judge ONLY the target app or browser window.\n"
+        "Keep every text field (quoted_answer, reached, missing, note) concise: 1 short phrase (under 15 words).\n\n"
         f"Original task: {task}\n"
         f"Checklist:\n{steps_block}\n\n"
         "Return ONLY valid JSON with this exact schema:\n"
@@ -249,7 +251,9 @@ def extract_screen_answer(
         "If the user asked to check/report a status, order, notification, number, or text, quote the exact "
         "matching text/status/dates from the screen verbatim.\n"
         "If the target info is NOT visible (for example: wrong page, login wall, still loading, error page), "
-        "set answered=false and describe what IS on screen.\n\n"
+        "set answered=false and describe what IS on screen.\n"
+        "IGNORE any Freefall control panel, Live Log, or overlay on the right side of the screen — judge ONLY the target app or browser window.\n"
+        "Keep every text field (quoted_answer, reached, missing, note) concise: 1 short phrase (under 15 words).\n\n"
         f"Task: {task}\n"
         f"Recent actions: {hist}\n\n"
         "Return ONLY valid JSON:\n"
@@ -318,12 +322,19 @@ def extract_partial_report(
         info = extract_screen_answer(task, jpeg_bytes, confirmed, provider=provider)
         if info.get("answered") and info.get("quoted_answer"):
             return info["quoted_answer"]
-        reached = (info.get("reached") or "current screen").strip().rstrip(".")
-        saw = (info.get("quoted_answer") or reached).strip().rstrip(".")
-        missing = (info.get("missing") or "").strip().rstrip(".")
+        def _trim(s: str, limit: int = 90) -> str:
+            t = (s or "").strip().rstrip(".")
+            if len(t) <= limit:
+                return t
+            cut = t[:limit].rsplit(" ", 1)[0].rstrip(",;:-")
+            return f"{cut}…"
+
+        reached = _trim(info.get("reached") or "current screen", 90)
+        saw = _trim(info.get("quoted_answer") or reached, 90)
+        missing = _trim(info.get("missing") or "", 90)
         if missing and "http" not in missing.lower():
-            return f"Reached {reached}. Did not confirm: {missing} ({reason})."
+            return f"Reached {reached} — still missing {missing}."
         if saw and saw != "current screen":
-            return f"Stopped ({reason}) while looking at {saw}."
+            return f"Stopped on {saw}."
     steps = "; ".join(confirmed[-3:]) or "no confirmed actions"
     return f"Stopped ({reason}) after {len(confirmed)} step(s): {steps}."
