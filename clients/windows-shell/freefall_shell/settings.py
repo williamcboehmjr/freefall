@@ -30,11 +30,53 @@ KOKORO_VOICES: tuple[str, ...] = (
 )
 
 
-def list_ollama_models(base_url: str = "http://127.0.0.1:11434", timeout: float = 1.5) -> list[str]:
-    """Query local Ollama /api/tags and return deduplicated installed model names in order."""
+def normalize_ollama_url(raw: str | None) -> str:
+    """Normalize an Ollama host/IP/URL (e.g. '192.168.0.2' or '.../v1/') to 'http://host:port'."""
+    from urllib.parse import urlsplit
+
+    s = (raw or "").strip()
+    if not s:
+        s = (os.environ.get("OLLAMA_HOST") or "").strip()
+    if not s:
+        return "http://127.0.0.1:11434"
+    s = s.rstrip("/")
+    if s.lower().endswith("/v1"):
+        s = s[:-3].rstrip("/")
+    if "://" not in s:
+        s = f"http://{s}"
+    parts = urlsplit(s)
+    scheme = parts.scheme.lower() if parts.scheme else "http"
+    host = parts.hostname or "127.0.0.1"
+    if host == "0.0.0.0":
+        host = "127.0.0.1"
+    port = parts.port or 11434
+    host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    return f"{scheme}://{host_fmt}:{port}"
+
+
+def is_loopback_url(url: str) -> bool:
+    """True when `url` points at a local loopback address."""
+    from urllib.parse import urlsplit
+
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in {"127.0.0.1", "localhost", "::1"}
+
+
+def get_ollama_base_url(settings: "AppSettings | None" = None) -> str:
+    """Return normalized Ollama server base URL from settings (or current settings.json)."""
+    s = settings if settings is not None else load_settings()
+    return normalize_ollama_url(getattr(s, "ollama_url", ""))
+
+
+def list_ollama_models(base_url: str | None = None, timeout: float = 1.5) -> list[str]:
+    """Query Ollama /api/tags and return deduplicated installed model names in order."""
     import urllib.request
 
-    url = f"{base_url.rstrip('/')}/api/tags"
+    resolved = normalize_ollama_url(base_url) if base_url else get_ollama_base_url()
+    url = f"{resolved}/api/tags"
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8", "replace"))
@@ -69,6 +111,7 @@ class AppSettings:
 
     # Models
     provider: str = "gemini:gemini-4-hydrogen"
+    ollama_url: str = "http://127.0.0.1:11434"
     live_model: str = "gemini-4-live"
     grounder: str = "gemini:gemini-3.5-flash-lite"
     max_turns: int = 20
@@ -137,6 +180,7 @@ def write_freefall_toml(settings: AppSettings) -> Path:
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
     runs_escaped = str(RUNS_DIR).replace("\\", "\\\\")
     lang_escaped = str(settings.stt_language or "").replace('"', "")
+    ollama_v1 = f"{get_ollama_base_url(settings)}/v1"
     toml_text = (
         f"max_turns = {int(settings.max_turns)}\n"
         f"max_tokens = {int(settings.max_tokens)}\n"
@@ -153,6 +197,8 @@ def write_freefall_toml(settings: AppSettings) -> Path:
         f"live_silence_ms = {int(settings.live_silence_ms)}\n"
         f"app_notes = {'true' if settings.app_notes else 'false'}\n"
         f'runs_dir = "{runs_escaped}"\n'
+        f"\n[base_urls]\n"
+        f'ollama = "{ollama_v1}"\n'
     )
     FREEFALL_TOML_PATH.write_text(toml_text, encoding="utf-8")
     return FREEFALL_TOML_PATH

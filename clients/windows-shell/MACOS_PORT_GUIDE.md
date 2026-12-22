@@ -2,15 +2,21 @@
 
 This document summarizes the cross-platform and Windows Shell (`clients/windows-shell/freefall_shell/`) upgrades in this fork so macOS tooling/agents can pull and mirror them in `app/Sources/FreefallApp/` (SwiftUI) and the shared Python core (`src/freefall/`).
 
-## 1. Dynamic Local Ollama Model & Voice Dropdowns
-- **Reference:** `freefall_shell/settings.py` (`list_ollama_models`, `KOKORO_VOICES`), `freefall_shell/ui.py` (`LiveLogPanel._show_model_menu`, `SettingsDialog._populate_model_combos`, `_refresh_ollama_models`, `_tts_voice`).
+## 1. Dynamic Local Ollama Server URL, Model & Voice Dropdowns
+- **Reference:** `freefall_shell/settings.py` (`ollama_url`, `normalize_ollama_url`, `is_loopback_url`, `get_ollama_base_url`, `list_ollama_models`, `KOKORO_VOICES`), `freefall_shell/ui.py` (`LiveLogPanel._show_model_menu`, `SettingsDialog._ollama_url`, `_populate_model_combos`, `_refresh_ollama_models`, `_tts_voice`).
 - **Behavior:**
-  - Query `GET http://127.0.0.1:11434/api/tags` with a short timeout (`1.5s`), deduplicate `models[].name`, and return `[]` gracefully when Ollama is offline.
+  - Expose an editable **Ollama server URL** setting (`ollama_url`, default `http://127.0.0.1:11434`). Users can enter a bare IP/host (`192.168.0.2`), Tailscale IP, or full URL (`http://192.168.0.2:11434/v1/`).
+  - `normalize_ollama_url()` strips trailing `/` and `/v1`, prepends `http://` if scheme is missing, maps `0.0.0.0` to `127.0.0.1`, and defaults missing port to `:11434` (`192.168.0.2` → `http://192.168.0.2:11434`).
+  - Query `GET {ollama_url}/api/tags` with a short timeout (`1.5s`), deduplicate `models[].name`, and return `[]` gracefully when Ollama is offline.
   - Populate the live panel model switcher popover/menu and Settings **Planner / Vision model** + **Click grounder** pickers with cloud presets (`gemini:gemini-4-hydrogen`, `gemini:gemini-3.5-flash-lite`, `gemini:gemini-4-neon`, etc.) plus every installed `ollama:<name>` model.
-  - Add a **Refresh Ollama** button that re-queries `/api/tags` in place without losing the current selection.
+  - Add a **↻ Refresh Ollama models** button that normalizes the **Ollama server URL** field and re-queries `/api/tags` in place without losing the current selection.
+  - **Critical Freefall core env vars for non-loopback `http://` LAN/Tailscale Ollama hosts:**
+    - `FREEFALL_OLLAMA_BASE_URL="{ollama_url}/v1"` (and write `[base_urls]\nollama = "{ollama_url}/v1"` into `freefall.toml`).
+    - `OLLAMA_HOST="{ollama_url}"`.
+    - `FREEFALL_ALLOW_CLEARTEXT_BASE_URL=1` whenever `ollama_url` starts with `http://` and is not loopback (`127.0.0.1`, `localhost`, `::1`) — otherwise `freefall/config.py`'s `check_base_url()` raises `ValueError`.
   - Expose **Voice listener** (`local-whisper` / `gemini-live`), **Whisper model** (`large-v3-turbo`, `distil-large-v3`, `medium.en`, `small.en`, `base.en`, `tiny.en`), and **Local TTS voice** (`af_heart`, `af_bella`, `af_sarah`, `af_nicole`, `am_adam`, `am_michael`, `bf_emma`, `bm_george`).
 - **macOS target:**
-  - SwiftUI settings / model picker under `app/Sources/FreefallApp/` calling `URLSession` against `http://127.0.0.1:11434/api/tags`.
+  - SwiftUI settings / model picker under `app/Sources/FreefallApp/` storing `ollama_url` (e.g., `http://192.168.0.2:11434` to share the Windows GPU box over LAN) and querying `URLSession` against `{ollama_url}/api/tags`, passing `FREEFALL_OLLAMA_BASE_URL` and `FREEFALL_ALLOW_CLEARTEXT_BASE_URL=1` when spawning the brain/provider.
   - Keep namespaced Ollama tags intact (e.g., `ollama:Maternion/mai-ui:8b` must strip only the leading `ollama:` prefix, **never** strip `/` or rewrite unknown prefixes).
 
 ## 2. Coordinate Normalization (`0..1000` → Display Logical Points/Pixels)

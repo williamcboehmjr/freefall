@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import sys
 from pathlib import Path
 
@@ -20,7 +21,7 @@ from freefall.server.dispatch import WireGate, scripted
 from freefall.server.session import Session, failure_message, history_hint, log, memory_hint
 
 from .decisions import GeminiDecider
-from .settings import FREEFALL_TOML_PATH, RUNS_DIR, get_gemini_api_key
+from .settings import FREEFALL_TOML_PATH, RUNS_DIR, get_gemini_api_key, get_ollama_base_url, is_loopback_url
 from .smart_brain import SmartSessionBrain
 
 
@@ -130,6 +131,11 @@ class SmartSession(Session):
 def main(argv: list[str] | None = None) -> int:
     ensure_dpi_aware()
     get_gemini_api_key()
+    ollama_base = get_ollama_base_url()
+    os.environ.setdefault("OLLAMA_HOST", ollama_base)
+    os.environ.setdefault("FREEFALL_OLLAMA_BASE_URL", f"{ollama_base}/v1")
+    if ollama_base.startswith("http://") and not is_loopback_url(ollama_base):
+        os.environ.setdefault("FREEFALL_ALLOW_CLEARTEXT_BASE_URL", "1")
 
     p = argparse.ArgumentParser(description="Hardened Freefall Brain Server")
     p.add_argument("--host", default="127.0.0.1")

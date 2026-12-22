@@ -14,7 +14,15 @@ from typing import Any
 
 from PySide6.QtCore import QObject, Signal
 
-from .settings import AppSettings, FREEFALL_PYTHON, RUNS_DIR, get_gemini_api_key, write_freefall_toml
+from .settings import (
+    AppSettings,
+    FREEFALL_PYTHON,
+    RUNS_DIR,
+    get_gemini_api_key,
+    get_ollama_base_url,
+    is_loopback_url,
+    write_freefall_toml,
+)
 from .verifier import capture_display_jpeg, decompose_task, verify_completion
 from .win_open import foreground_display
 
@@ -271,6 +279,11 @@ class FreefallRunner(QObject):
         api_key = get_gemini_api_key()
         if api_key:
             env["GEMINI_API_KEY"] = api_key
+        ollama_base = get_ollama_base_url(settings)
+        env["OLLAMA_HOST"] = ollama_base
+        env["FREEFALL_OLLAMA_BASE_URL"] = f"{ollama_base}/v1"
+        if ollama_base.startswith("http://") and not is_loopback_url(ollama_base):
+            env["FREEFALL_ALLOW_CLEARTEXT_BASE_URL"] = "1"
         env["PYTHONUNBUFFERED"] = "1"
 
         pkg = Path(__file__).resolve().parent.name

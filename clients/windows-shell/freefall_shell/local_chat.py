@@ -83,9 +83,9 @@ class LocalGemmaChat(QObject):
     response_ready = Signal(str, str, float)  # reply, action, elapsed_ms
     error = Signal(str)
 
-    def __init__(self, base_url: str = "http://127.0.0.1:11434", parent: QObject | None = None) -> None:
+    def __init__(self, base_url: str | None = None, parent: QObject | None = None) -> None:
         super().__init__(parent)
-        self._base_url = base_url.rstrip("/")
+        self._base_url = base_url.rstrip("/") if base_url else None
         self._history: list[dict[str, str]] = []
         self._lock = threading.Lock()
 
@@ -109,8 +109,11 @@ class LocalGemmaChat(QObject):
             "format": "json",
             "options": {"temperature": 0.3, "num_predict": 220},
         }
+        from .settings import get_ollama_base_url, normalize_ollama_url
+
+        base = normalize_ollama_url(self._base_url) if self._base_url else get_ollama_base_url()
         req = urllib.request.Request(
-            f"{self._base_url}/api/chat",
+            f"{base}/api/chat",
             data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",

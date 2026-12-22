@@ -55,7 +55,7 @@ from PySide6.QtWidgets import (
 from freefall.capture.displays import list_displays
 
 from .memory import AGENT_DIR, compact_memory, get_memory_stats, refresh_environment
-from .settings import KOKORO_VOICES, AppSettings, list_audio_devices, list_ollama_models
+from .settings import KOKORO_VOICES, AppSettings, list_audio_devices, list_ollama_models, normalize_ollama_url
 from .win_open import choose_callout_anchor, foreground_window_rect
 
 ACCENT_PRESETS = (
@@ -1941,12 +1941,16 @@ class SettingsDialog(QDialog):
         self._grounder.setEditable(True)
         f_mod.addRow("Click grounder", self._grounder)
 
+        self._ollama_url = QLineEdit(getattr(s, "ollama_url", "http://127.0.0.1:11434"))
+        self._ollama_url.setPlaceholderText("http://127.0.0.1:11434 or http://192.168.0.2:11434")
+        f_mod.addRow("Ollama server URL", self._ollama_url)
+
         ref_row = QHBoxLayout()
         ref_row.setContentsMargins(0, 0, 0, 0)
         ref_row.addStretch(1)
         self._refresh_ollama_btn = QPushButton("↻  Refresh Ollama models")
         self._refresh_ollama_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._refresh_ollama_btn.setToolTip("Re-query installed models from http://127.0.0.1:11434")
+        self._refresh_ollama_btn.setToolTip("Re-query installed models from the Ollama server URL above")
         self._refresh_ollama_btn.setStyleSheet(
             "QPushButton { background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.10); "
             "border-radius: 7px; padding: 4px 10px; font-size: 11px; color: #C8CEDD; }"
@@ -1957,7 +1961,7 @@ class SettingsDialog(QDialog):
         ref_wrap = QWidget()
         ref_wrap.setLayout(ref_row)
         f_mod.addRow("", ref_wrap)
-        self._populate_model_combos(s.provider, s.grounder)
+        self._populate_model_combos(s.provider, s.grounder, getattr(s, "ollama_url", None))
 
         self._max_turns = QSpinBox()
         self._max_turns.setRange(4, 60)
@@ -2226,8 +2230,14 @@ class SettingsDialog(QDialog):
         _refresh_mem_ui()
         self._stack.addWidget(p_mem)
 
-    def _populate_model_combos(self, selected_provider: str, selected_grounder: str) -> None:
-        local = [f"ollama:{name}" for name in list_ollama_models()]
+    def _populate_model_combos(
+        self,
+        selected_provider: str,
+        selected_grounder: str,
+        ollama_url: str | None = None,
+    ) -> None:
+        resolved_url = normalize_ollama_url(ollama_url) if ollama_url else None
+        local = [f"ollama:{name}" for name in list_ollama_models(resolved_url)]
         planner_items = [
             "gemini:gemini-4-hydrogen",
             "gemini:gemini-3.5-flash-lite",
@@ -2264,7 +2274,9 @@ class SettingsDialog(QDialog):
     def _refresh_ollama_models(self) -> None:
         cur_p = self._model.currentText().strip()
         cur_g = self._grounder.currentText().strip()
-        self._populate_model_combos(cur_p, cur_g)
+        norm_url = normalize_ollama_url(self._ollama_url.text())
+        self._ollama_url.setText(norm_url)
+        self._populate_model_combos(cur_p, cur_g, ollama_url=norm_url)
 
     def _reset_defaults(self) -> None:
         d = AppSettings()
@@ -2278,6 +2290,7 @@ class SettingsDialog(QDialog):
         self._instant_cmds.setChecked(d.instant_commands)
         self._start_login.setChecked(d.start_on_login)
         self._model.setCurrentText(d.provider)
+        self._ollama_url.setText(d.ollama_url)
         self._live_model.setCurrentText(d.live_model)
         self._grounder.setCurrentText(d.grounder)
         self._max_turns.setValue(d.max_turns)
@@ -2326,6 +2339,7 @@ class SettingsDialog(QDialog):
             instant_commands=self._instant_cmds.isChecked(),
             start_on_login=self._start_login.isChecked(),
             provider=self._model.currentText().strip() or "gemini:gemini-4-hydrogen",
+            ollama_url=normalize_ollama_url(self._ollama_url.text()),
             live_model=self._live_model.currentText().strip() or "gemini-4-live",
             grounder=self._grounder.currentText().strip() or "gemini:gemini-3.5-flash-lite",
             max_turns=int(self._max_turns.value()),
