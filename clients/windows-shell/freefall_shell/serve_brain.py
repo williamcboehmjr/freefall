@@ -121,6 +121,7 @@ class SmartSession(Session):
                         HybridPlanner.plan, t.title, active_provider, ollama_url
                     )
                     planner_src = HybridPlanner._last_planner_source
+                    log(f"task {t.id} hybrid plan ({planner_src}, {len(planned_steps)} steps)")
                     if planned_steps and all(s.profile in ("browser", "terminal") for s in planned_steps):
                         runs_path = Path(self.cfg.runs_dir) if getattr(self.cfg, "runs_dir", "") else RUNS_DIR
                         orch = NocaHybridOrchestrator(runs_dir=runs_path)
@@ -170,6 +171,8 @@ class SmartSession(Session):
                                         worked.append(f"{ev.profile}: {ev.summary}")
                                         last_summary = ev.summary
                                         log(f"task {t.id} step {step.id} [{step.profile}] ok: {ev.summary}")
+                                        if step.profile == "browser":
+                                            await asyncio.sleep(1.0)
                                         continue
                                     log(f"task {t.id} step {step.id} [{step.profile}] failed ({ev.summary}); falling back to computer step")
                                     step_instr = step.title
