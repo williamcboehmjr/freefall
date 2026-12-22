@@ -10,8 +10,11 @@ from PySide6.QtCore import (
     QEasingCurve,
     QParallelAnimationGroup,
     QPoint,
+    QPointF,
     QPropertyAnimation,
     QRect,
+    QRectF,
+    QSize,
     QTimer,
     Qt,
     Signal,
@@ -23,6 +26,7 @@ from PySide6.QtGui import (
     QPainter,
     QPen,
     QPixmap,
+    QPolygonF,
 )
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -175,6 +179,27 @@ def make_tray_icon(state: str = "idle", accent_hex: str = "#6366F1") -> QIcon:
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(ring_color)
         p.drawEllipse(25, 25, 14, 14)
+    p.end()
+    return QIcon(pix)
+
+
+def _make_transport_icon(kind: str, color_hex: str) -> QIcon:
+    """Crisp minimalist vector transport icon (play / pause / stop) on a 32x32 transparent canvas."""
+    pix = QPixmap(32, 32)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    col = QColor(color_hex)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(col)
+    if kind == "play":
+        poly = QPolygonF([QPointF(9.5, 6.0), QPointF(25.5, 16.0), QPointF(9.5, 26.0)])
+        p.drawPolygon(poly)
+    elif kind == "pause":
+        p.drawRoundedRect(QRectF(8.0, 6.5, 5.5, 19.0), 2.0, 2.0)
+        p.drawRoundedRect(QRectF(18.5, 6.5, 5.5, 19.0), 2.0, 2.0)
+    elif kind == "stop":
+        p.drawRoundedRect(QRectF(7.5, 7.5, 17.0, 17.0), 3.0, 3.0)
     p.end()
     return QIcon(pix)
 
@@ -694,31 +719,34 @@ class FreefallPanel(QWidget):
         body_lay.setContentsMargins(0, 0, 0, 0)
         body_lay.setSpacing(10)
 
-        # Prompt bar with inline Play / Pause / Stop transport controls
+        # Prompt bar with minimalist vector Play / Pause / Stop controls
         self._state = "idle"
         prompt_row = QHBoxLayout()
-        prompt_row.setSpacing(5)
+        prompt_row.setSpacing(4)
         self._input = QLineEdit()
         self._input.setPlaceholderText("Speak with Ctrl+Alt+Space or type a task…")
         self._input.returnPressed.connect(self._submit_input)
 
-        self._play_btn = QPushButton("▶")
+        self._play_btn = QPushButton("")
         self._play_btn.setToolTip("Run task / Resume")
         self._play_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._play_btn.setFixedSize(32, 32)
+        self._play_btn.setFixedSize(28, 28)
+        self._play_btn.setIconSize(QSize(13, 13))
         self._play_btn.clicked.connect(self._on_play_click)
 
-        self._pause_btn = QPushButton("⏸")
+        self._pause_btn = QPushButton("")
         self._pause_btn.setToolTip("Pause running task")
         self._pause_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._pause_btn.setFixedSize(32, 32)
+        self._pause_btn.setFixedSize(28, 28)
+        self._pause_btn.setIconSize(QSize(13, 13))
         self._pause_btn.setEnabled(False)
         self._pause_btn.clicked.connect(self.pause_clicked.emit)
 
-        self._stop_btn = QPushButton("⏹")
+        self._stop_btn = QPushButton("")
         self._stop_btn.setToolTip("Stop everything (Esc)")
         self._stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._stop_btn.setFixedSize(32, 32)
+        self._stop_btn.setFixedSize(28, 28)
+        self._stop_btn.setIconSize(QSize(13, 13))
         self._stop_btn.clicked.connect(self.stop_clicked.emit)
 
         prompt_row.addWidget(self._input, 1)
@@ -890,39 +918,49 @@ class FreefallPanel(QWidget):
             self._submit_input()
 
     def _style_transport(self, state: str) -> None:
-        ac, hov = _accent_pair(self._accent)
         active_run = state in ("thinking", "acting")
         paused = state == "paused"
         self._play_btn.setToolTip("Resume paused task" if paused else "Run task")
+
+        # Minimalist green Play
+        play_col = "#4ADE80" if paused else "#22C55E"
+        self._play_btn.setIcon(_make_transport_icon("play", play_col))
         if paused:
             self._play_btn.setStyleSheet(
-                "QPushButton { background: #F59E0B; border: none; border-radius: 9px; color: #0B0D14; font-size: 13px; font-weight: 700; }"
-                "QPushButton:hover { background: #FBBF24; }"
+                "QPushButton { background: rgba(34, 197, 94, 0.16); border: 1px solid rgba(74, 222, 128, 0.55); border-radius: 8px; padding: 0; }"
+                "QPushButton:hover { background: rgba(34, 197, 94, 0.28); border-color: #4ADE80; }"
             )
         else:
             self._play_btn.setStyleSheet(
-                f"QPushButton {{ background: {ac}; border: none; border-radius: 9px; color: #FFFFFF; font-size: 13px; font-weight: 700; }}"
-                f"QPushButton:hover {{ background: {hov}; }}"
+                "QPushButton { background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 8px; padding: 0; }"
+                "QPushButton:hover { background: rgba(34, 197, 94, 0.18); border-color: rgba(34, 197, 94, 0.45); }"
             )
+
+        # Minimalist yellow Pause
         self._pause_btn.setEnabled(active_run)
+        self._pause_btn.setIcon(_make_transport_icon("pause", "#EAB308" if active_run else "#6B7280"))
         if active_run:
             self._pause_btn.setStyleSheet(
-                "QPushButton { background: rgba(245, 158, 11, 0.22); border: 1px solid rgba(245, 158, 11, 0.55); border-radius: 9px; color: #FCD34D; font-size: 13px; }"
-                "QPushButton:hover { background: rgba(245, 158, 11, 0.35); }"
+                "QPushButton { background: rgba(234, 179, 8, 0.14); border: 1px solid rgba(234, 179, 8, 0.48); border-radius: 8px; padding: 0; }"
+                "QPushButton:hover { background: rgba(234, 179, 8, 0.28); border-color: #FACC15; }"
             )
         else:
             self._pause_btn.setStyleSheet(
-                "QPushButton { background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 9px; color: #5C6478; font-size: 13px; }"
+                "QPushButton { background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.07); border-radius: 8px; padding: 0; }"
             )
-        if active_run or paused or state == "listening":
+
+        # Minimalist red Stop
+        hot_stop = active_run or paused or state == "listening"
+        self._stop_btn.setIcon(_make_transport_icon("stop", "#F87171" if hot_stop else "#EF4444"))
+        if hot_stop:
             self._stop_btn.setStyleSheet(
-                "QPushButton { background: rgba(239, 68, 68, 0.26); border: 1px solid rgba(239, 68, 68, 0.62); border-radius: 9px; color: #FCA5A5; font-size: 13px; }"
-                "QPushButton:hover { background: rgba(239, 68, 68, 0.42); color: #FFFFFF; }"
+                "QPushButton { background: rgba(239, 68, 68, 0.16); border: 1px solid rgba(248, 113, 113, 0.52); border-radius: 8px; padding: 0; }"
+                "QPushButton:hover { background: rgba(239, 68, 68, 0.30); border-color: #F87171; }"
             )
         else:
             self._stop_btn.setStyleSheet(
-                "QPushButton { background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.10); border-radius: 9px; color: #9BA3B8; font-size: 13px; }"
-                "QPushButton:hover { background: rgba(239, 68, 68, 0.25); color: #FCA5A5; }"
+                "QPushButton { background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 8px; padding: 0; }"
+                "QPushButton:hover { background: rgba(239, 68, 68, 0.18); border-color: rgba(239, 68, 68, 0.45); }"
             )
 
     def _submit_input(self) -> None:
