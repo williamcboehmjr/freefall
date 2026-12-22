@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import math
 import re
+import sys
 import time
 from dataclasses import dataclass, field
 from typing import Any, Sequence
@@ -15,7 +16,10 @@ from PySide6.QtWidgets import QWidget
 
 from .win_open import foreground_window_rect
 
-user32 = ctypes.WinDLL("user32", use_last_error=True)
+if sys.platform == "win32":
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+else:
+    user32 = None  # type: ignore[assignment]
 GWL_EXSTYLE = -20
 WS_EX_LAYERED = 0x00080000
 WS_EX_TRANSPARENT = 0x00000020
@@ -115,13 +119,36 @@ class MonitorOverlay(QWidget):
         self._apply_win32_clickthrough(True)
 
     def _apply_win32_clickthrough(self, clickthrough: bool) -> None:
-        hwnd = int(self.winId())
-        style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-        if clickthrough:
-            new_style = style | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
-        else:
-            new_style = (style | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) & ~WS_EX_TRANSPARENT
-        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
+        if sys.platform == "win32" and user32 is not None:
+            hwnd = int(self.winId())
+            style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            if clickthrough:
+                new_style = style | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+            else:
+                new_style = (style | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) & ~WS_EX_TRANSPARENT
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
+        elif sys.platform == "darwin":
+            try:
+                import objc
+                from AppKit import (
+                    NSFloatingWindowLevel,
+                    NSWindowCollectionBehaviorCanJoinAllSpaces,
+                    NSWindowCollectionBehaviorFullScreenAuxiliary,
+                    NSWindowCollectionBehaviorStationary,
+                )
+
+                view = objc.objc_object(c_void_p=int(self.winId()))
+                ns_win = view.window() if view is not None else None
+                if ns_win is not None:
+                    ns_win.setIgnoresMouseEvents_(bool(clickthrough))
+                    ns_win.setLevel_(NSFloatingWindowLevel + 2)
+                    ns_win.setCollectionBehavior_(
+                        NSWindowCollectionBehaviorCanJoinAllSpaces
+                        | NSWindowCollectionBehaviorFullScreenAuxiliary
+                        | NSWindowCollectionBehaviorStationary
+                    )
+            except Exception:
+                pass
 
     def set_user_draw(self, enabled: bool) -> None:
         self._user_draw = enabled

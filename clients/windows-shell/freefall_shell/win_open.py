@@ -3,22 +3,30 @@
 from __future__ import annotations
 
 import ctypes
-import ctypes.wintypes
 import os
 import re
 import shutil
 import subprocess
+import sys
 import time
-import winreg
 from pathlib import Path
 from typing import Any
 
-import win32con
-import win32gui
-import win32process
-try:
-    import win32api
-except Exception:  # pragma: no cover
+if sys.platform == "win32":
+    import ctypes.wintypes
+    import winreg
+    import win32con
+    import win32gui
+    import win32process
+    try:
+        import win32api
+    except Exception:  # pragma: no cover
+        win32api = None  # type: ignore[assignment]
+else:
+    winreg = None  # type: ignore[assignment]
+    win32con = None  # type: ignore[assignment]
+    win32gui = None  # type: ignore[assignment]
+    win32process = None  # type: ignore[assignment]
     win32api = None  # type: ignore[assignment]
 
 from freefall.capture.displays import display_at, list_displays
@@ -659,3 +667,17 @@ def open_target(name: str) -> tuple[bool, str]:
     """Focus an existing window or launch a Windows app/folder natively in milliseconds."""
     ok, msg, _ = open_target_with_hwnd(name)
     return ok, msg
+
+
+if sys.platform == "darwin":
+    from .mac_open import (  # type: ignore[assignment]  # noqa: F401,E402
+        choose_callout_anchor,
+        describe_open_windows,
+        display_for_hwnd,
+        foreground_display,
+        foreground_window_rect,
+        get_monitor_layout,
+        open_target,
+        open_target_with_hwnd,
+        resolve_display_by_name,
+    )

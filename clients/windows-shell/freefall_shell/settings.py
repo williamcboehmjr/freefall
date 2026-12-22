@@ -10,9 +10,11 @@ from pathlib import Path
 
 GUI_DIR = Path(__file__).resolve().parent
 FREEFALL_ROOT = GUI_DIR.parent
-RUNS_DIR = FREEFALL_ROOT / "runs"
-SETTINGS_PATH = GUI_DIR / "settings.json"
-FREEFALL_TOML_PATH = GUI_DIR / "freefall.toml"
+_ENV_DATA_DIR = os.environ.get("FREEFALL_SHELL_DATA_DIR", "").strip()
+DATA_DIR = Path(_ENV_DATA_DIR).expanduser() if _ENV_DATA_DIR else GUI_DIR
+RUNS_DIR = (DATA_DIR / "runs") if _ENV_DATA_DIR else (FREEFALL_ROOT / "runs")
+SETTINGS_PATH = DATA_DIR / "settings.json"
+FREEFALL_TOML_PATH = DATA_DIR / "freefall.toml"
 _MSI_PYTHON = Path(r"C:\Program Files\Freefall\brain\python\python.exe")
 FREEFALL_PYTHON = _MSI_PYTHON if _MSI_PYTHON.is_file() else Path(sys.executable)
 _RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -88,14 +90,14 @@ def load_settings() -> AppSettings:
 
 
 def save_settings(settings: AppSettings) -> None:
-    GUI_DIR.mkdir(parents=True, exist_ok=True)
+    SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
     SETTINGS_PATH.write_text(json.dumps(asdict(settings), indent=2), encoding="utf-8")
     write_freefall_toml(settings)
 
 
 def write_freefall_toml(settings: AppSettings) -> Path:
     """Write Freefall TOML config consumed by freefall.cli run --config."""
-    GUI_DIR.mkdir(parents=True, exist_ok=True)
+    FREEFALL_TOML_PATH.parent.mkdir(parents=True, exist_ok=True)
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
     runs_escaped = str(RUNS_DIR).replace("\\", "\\\\")
     lang_escaped = str(settings.stt_language or "").replace('"', "")
@@ -158,25 +160,131 @@ def resolve_audio_device(name: str, is_input: bool) -> int | None:
 
 
 def get_gemini_api_key() -> str:
-    """Read GEMINI_API_KEY from process or Windows User environment; never log or print it."""
+    """Read GEMINI_API_KEY from process env, Windows Registry, or macOS Keychain; never log or print it."""
     key = os.environ.get("GEMINI_API_KEY", "").strip()
     if key:
         return key
-    try:
-        import winreg
+    if sys.platform == "win32":
+        try:
+            import winreg
 
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as reg_key:
-            val, _ = winreg.QueryValueEx(reg_key, "GEMINI_API_KEY")
-            if isinstance(val, str) and val.strip():
-                os.environ["GEMINI_API_KEY"] = val.strip()
-                return val.strip()
-    except Exception:
-        pass
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as reg_key:
+                val, _ = winreg.QueryValueEx(reg_key, "GEMINI_API_KEY")
+                if isinstance(val, str) and val.strip():
+                    os.environ["GEMINI_API_KEY"] = val.strip()
+                    return val.strip()
+        except Exception:
+            pass
+    elif sys.platform == "darwin":
+        try:
+            import subprocess
+
+            res = subprocess.run(
+                ["security", "find-generic-password", "-s", "ai.freefall.shell", "-a", "GEMINI_API_KEY", "-w"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                val = res.stdout.strip()
+                os.environ["GEMINI_API_KEY"] = val
+                return val
+        except Exception:
+            pass
     return ""
 
 
+def save_gemini_api_key(api_key: str) -> tuple[bool, str]:
+    """Store GEMINI_API_KEY in process env + OS secure storage (Keychain on macOS, HKCU Env on Windows)."""
+    val = (api_key or "").strip()
+    if not val:
+        return False, "API key is empty"
+    os.environ["GEMINI_API_KEY"] = val
+    if sys.platform == "darwin":
+        try:
+            import subprocess
+
+            subprocess.run(
+                ["security", "delete-generic-password", "-s", "ai.freefall.shell", "-a", "GEMINI_API_KEY"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+            )
+            res = subprocess.run(
+                [
+                    "security",
+                    "add-generic-password",
+                    "-s",
+                    "ai.freefall.shell",
+                    "-a",
+                    "GEMINI_API_KEY",
+                    "-T",
+                    "/usr/bin/security",
+                    "-w",
+                    val,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+            )
+            if res.returncode == 0:
+                return True, "Saved to macOS Keychain"
+            return True, "Active for this session (Keychain save skipped)"
+        except Exception:
+            return True, "Active for this session"
+    if sys.platform == "win32":
+        try:
+            import winreg
+
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, "Environment") as reg_key:
+                winreg.SetValueEx(reg_key, "GEMINI_API_KEY", 0, winreg.REG_SZ, val)
+            return True, "Saved to Windows User Environment"
+        except Exception:
+            return True, "Active for this session"
+    return True, "Active for this session"
+
+
 def sync_start_on_login(enabled: bool) -> bool:
-    """Register or remove HKCU Run entry to start Freefall minimized to tray at login."""
+    """Register or remove login startup entry (HKCU Run on Windows, LaunchAgent plist on macOS)."""
+    if sys.platform == "darwin":
+        try:
+            import plistlib
+
+            plist_dir = Path.home() / "Library" / "LaunchAgents"
+            plist_path = plist_dir / "ai.freefall.shell.plist"
+            if not enabled:
+                if plist_path.exists():
+                    plist_path.unlink()
+                return True
+            plist_dir.mkdir(parents=True, exist_ok=True)
+            bundle_env = os.environ.get("FREEFALL_APP_BUNDLE", "").strip()
+            bundle_bin = (
+                Path(bundle_env).resolve() / "Contents" / "MacOS" / "Freefall"
+                if bundle_env
+                else Path("/Applications/Freefall.app/Contents/MacOS/Freefall")
+            )
+            if bundle_env or str(GUI_DIR).startswith("/Applications/Freefall.app"):
+                prog_args = [str(bundle_bin), "--minimized"]
+            else:
+                pkg = GUI_DIR.name
+                root = str(FREEFALL_ROOT)
+                prog_args = [
+                    str(sys.executable),
+                    "-B",
+                    "-c",
+                    f"import sys; sys.path.insert(0, {root!r}); from {pkg}.app import main; sys.exit(main(['--minimized']))",
+                ]
+            payload = {
+                "Label": "ai.freefall.shell",
+                "ProgramArguments": prog_args,
+                "RunAtLoad": True,
+                "KeepAlive": False,
+            }
+            with plist_path.open("wb") as fh:
+                plistlib.dump(payload, fh)
+            return True
+        except Exception:
+            return False
     if sys.platform != "win32":
         return False
     try:

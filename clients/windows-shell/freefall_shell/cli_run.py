@@ -9,9 +9,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from freefall._win32 import ensure_dpi_aware
+from .platform_utils import ensure_dpi_aware, make_live_backend as make_act_backend
 from freefall.act.interrupt import UserInputMonitor
-from freefall.act.windows import WindowsBackend
 from freefall.brain import BrainConfig, timing_table
 from freefall.capture.backends import make_backend
 from freefall.capture.capturer import Capturer
@@ -64,7 +63,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
     provider = get_provider(cfg.provider, cfg)
     decider = GeminiDecider()
     killswitch = KillSwitch()
-    executor = SmartExecutor(WindowsBackend(), clock, killswitch, live=live)
+    executor = SmartExecutor(make_act_backend(), clock, killswitch, live=live)
     display = pick_display(cfg.display)
     ring = FrameRing(cfg.ring_size)
 
@@ -74,14 +73,14 @@ async def _run_cli(args: argparse.Namespace) -> int:
 
     def _make_capturer(disp) -> Capturer:
         return Capturer(
-            make_backend("mss"),
+            make_backend("auto"),
             disp,
             clock,
             ring,
             fps=cfg.fps,
             max_edge=cfg.max_edge,
             jpeg_quality=cfg.jpeg_quality,
-            gate=ChangeGate(cfg.change_threshold, cfg.heartbeat_s),
+            gate=ChangeGate(min(float(cfg.change_threshold), 0.1), min(float(cfg.heartbeat_s), 0.35)),
             on_capture_lost=_capture_lost,
         )
 
@@ -109,8 +108,9 @@ async def _run_cli(args: argparse.Namespace) -> int:
         out(f"capture switched -> display {new_disp.display_id} {new_disp.width_pt:.0f}x{new_disp.height_pt:.0f}px")
 
     executor._switch_display_cb = switch_display
+    cap_name = getattr(capturer_box[0].backend, "name", "auto")
     out(
-        f"capture: mss display {display.display_id} {display.width_pt:.0f}x{display.height_pt:.0f}px, "
+        f"capture: {cap_name} display {display.display_id} {display.width_pt:.0f}x{display.height_pt:.0f}px, "
         f"<= {cfg.max_edge}px q={cfg.jpeg_quality}, provider={cfg.provider}"
     )
     capturer_box[0].start()

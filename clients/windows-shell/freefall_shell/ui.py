@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import os
 import re
+import sys
 
 from PySide6.QtCore import (
     QEasingCurve,
@@ -319,6 +320,52 @@ class CollapsibleSection(QWidget):
         self.height_changing.emit()
 
 
+def _apply_macos_floating(widget: QWidget) -> None:
+    """Keep a Qt tool window floating above all other apps on macOS even when unfocused."""
+    if sys.platform != "darwin":
+        return
+    try:
+        import objc
+        from AppKit import (
+            NSFloatingWindowLevel,
+            NSWindowCollectionBehaviorCanJoinAllSpaces,
+            NSWindowCollectionBehaviorFullScreenAuxiliary,
+        )
+
+        view = objc.objc_object(c_void_p=int(widget.winId()))
+        ns_win = view.window() if view is not None else None
+        if ns_win is not None:
+            ns_win.setHidesOnDeactivate_(False)
+            ns_win.setLevel_(NSFloatingWindowLevel + 1)
+            ns_win.setCollectionBehavior_(
+                NSWindowCollectionBehaviorCanJoinAllSpaces
+                | NSWindowCollectionBehaviorFullScreenAuxiliary
+            )
+    except Exception:
+        pass
+
+
+def _move_widget_to_corner(widget: QWidget, corner: str, offset_y: int = 0) -> None:
+    """Move a floating widget to a screen corner ('top-left'|'top-right'|'bottom-left'|'bottom-right')."""
+    from PySide6.QtGui import QGuiApplication
+
+    screens = QGuiApplication.screens()
+    screen = widget.screen() or QGuiApplication.primaryScreen() or (screens[0] if screens else None)
+    if screen is None:
+        return
+    geo = screen.availableGeometry()
+    w = max(widget.width(), widget.sizeHint().width())
+    h = max(widget.height(), widget.sizeHint().height())
+    c = (corner or "top-right").strip().lower()
+    mx, my = 16, 12
+    x = geo.x() + mx if "left" in c else geo.x() + geo.width() - w - mx
+    if "bottom" in c:
+        y = geo.y() + geo.height() - h - my - offset_y
+    else:
+        y = geo.y() + my + offset_y
+    widget.move(max(geo.x() + 8, x), max(geo.y() + 8, y))
+
+
 class StatusPill(QWidget):
     """Minimal floating always-on-top status, voice, pen, and panel pill."""
 
@@ -359,15 +406,15 @@ class StatusPill(QWidget):
         )
 
         row = QHBoxLayout(self._shell)
-        row.setContentsMargins(13, 6, 8, 6)
-        row.setSpacing(7)
+        row.setContentsMargins(10, 5, 8, 5)
+        row.setSpacing(6)
 
         self._dot = QLabel("●")
         self._dot.setFixedWidth(12)
         self._dot.setStyleSheet("border: none; background: transparent; color: #7C859B; font-size: 10px;")
 
         self._label = QLabel("Freefall · Idle")
-        self._label.setFixedWidth(122)
+        self._label.setFixedWidth(116)
         self._label.setStyleSheet(
             "border: none; background: transparent; color: #ECEEF4; font-size: 12px; font-weight: 600;"
         )
@@ -377,7 +424,7 @@ class StatusPill(QWidget):
 
         self._mic_btn = QPushButton("Live")
         self._mic_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._mic_btn.setFixedHeight(26)
+        self._mic_btn.setFixedHeight(22)
         self._mic_btn.clicked.connect(self.toggle_mic_clicked.emit)
 
         self._pen_btn = QPushButton("Pen")
@@ -475,13 +522,6 @@ class StatusPill(QWidget):
         self._pen_on = active
         self._style_pen_btn(active)
 
-    def keyPressEvent(self, event) -> None:
-        if event.key() == Qt.Key.Key_Escape:
-            self.stop_clicked.emit()
-            event.accept()
-            return
-        super().keyPressEvent(event)
-
     def _style_pen_btn(self, on: bool) -> None:
         if on:
             self._pen_btn.setStyleSheet(
@@ -500,15 +540,15 @@ class StatusPill(QWidget):
         if hot:
             self._mic_btn.setText("Live On")
             self._mic_btn.setStyleSheet(
-                f"QPushButton {{ background-color: {ac}; border: none; border-radius: 12px; "
-                f"padding: 0 11px; color: #FFFFFF; font-size: 11px; font-weight: 600; }}"
+                f"QPushButton {{ background-color: {ac}; border: none; border-radius: 10px; "
+                f"padding: 0 7px; color: #FFFFFF; font-size: 10px; font-weight: 600; }}"
                 f"QPushButton:hover {{ background-color: {hov}; }}"
             )
         else:
             self._mic_btn.setText("Live")
             self._mic_btn.setStyleSheet(
                 f"QPushButton {{ background-color: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.10); "
-                f"border-radius: 12px; padding: 0 10px; color: #D2D6E2; font-size: 11px; font-weight: 500; }}"
+                f"border-radius: 10px; padding: 0 7px; color: #D2D6E2; font-size: 10px; font-weight: 500; }}"
                 f"QPushButton:hover {{ background-color: {_rgba(ac, 0.24)}; border-color: {ac}; }}"
             )
 
@@ -561,6 +601,13 @@ class StatusPill(QWidget):
             event.accept()
             return
         super().keyPressEvent(event)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        _apply_macos_floating(self)
+
+    def move_to_corner(self, corner: str) -> None:
+        _move_widget_to_corner(self, corner, offset_y=0)
 
 
 class FreefallPanel(QWidget):
@@ -950,7 +997,10 @@ class FreefallPanel(QWidget):
             self._thumb.setPixmap(scaled)
 
     def toggle_collapse(self) -> None:
-        self._collapsed = not self._collapsed
+        self.set_collapsed(not self._collapsed)
+
+    def set_collapsed(self, collapsed: bool) -> None:
+        self._collapsed = bool(collapsed)
         self._body.setVisible(not self._collapsed)
         self._collapse_btn.setText("+" if self._collapsed else "–")
         cur = self.geometry()
@@ -960,6 +1010,13 @@ class FreefallPanel(QWidget):
         self._geom_anim.setEndValue(QRect(cur.x(), cur.y(), self._panel_width, target_h))
         self._geom_anim.start()
         self._emit_sections()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        _apply_macos_floating(self)
+
+    def move_to_corner(self, corner: str, pill_height: int = 58) -> None:
+        _move_widget_to_corner(self, corner, offset_y=pill_height)
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -1153,6 +1210,10 @@ class ActionPromptCard(QWidget):
 
     def mouseReleaseEvent(self, _event) -> None:
         self._drag_pos = None
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        _apply_macos_floating(self)
 
     def keyPressEvent(self, event) -> None:
         if event.key() == Qt.Key.Key_Escape:
@@ -1493,6 +1554,10 @@ class ScreenCalloutCard(QWidget):
             return
         super().keyPressEvent(event)
 
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        _apply_macos_floating(self)
+
 
 class CaptionToast(QWidget):
     """Floating dark-glass caption pill for Freefall say/speech messages on screen."""
@@ -1554,6 +1619,10 @@ class CaptionToast(QWidget):
         self.raise_()
         ms = 9000 if clean.endswith("?") else 6000
         self._hide_timer.start(ms)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        _apply_macos_floating(self)
 
 
 class SettingsDialog(QDialog):
@@ -1730,6 +1799,38 @@ class SettingsDialog(QDialog):
             "Models & Budgets",
             "Select Gemini models for Live mode, click grounding, and multi-step planning.",
         )
+        from .settings import get_gemini_api_key
+
+        has_key = bool(get_gemini_api_key())
+        key_row = QWidget()
+        key_lay = QHBoxLayout(key_row)
+        key_lay.setContentsMargins(0, 0, 0, 0)
+        key_lay.setSpacing(6)
+        self._api_key = QLineEdit()
+        self._api_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self._api_key.setPlaceholderText(
+            "Saved (leave blank to keep current key)" if has_key else "Paste Google AI Studio key (AIza...)"
+        )
+        btn_show_key = QPushButton("Show")
+        btn_show_key.setCheckable(True)
+        btn_show_key.setFixedWidth(54)
+
+        def _toggle_key_vis(checked: bool) -> None:
+            self._api_key.setEchoMode(QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password)
+            btn_show_key.setText("Hide" if checked else "Show")
+
+        btn_show_key.toggled.connect(_toggle_key_vis)
+        self._api_key_status = QLabel("Saved" if has_key else "Not set")
+        self._api_key_status.setStyleSheet(
+            "color: #34D399; font-size: 11px; font-weight: 600;"
+            if has_key
+            else "color: #F59E0B; font-size: 11px; font-weight: 600;"
+        )
+        key_lay.addWidget(self._api_key, 1)
+        key_lay.addWidget(btn_show_key)
+        key_lay.addWidget(self._api_key_status)
+        f_mod.addRow("Gemini API key", key_row)
+
         self._model = QComboBox()
         self._model.setEditable(True)
         for m in ("gemini:gemini-4-hydrogen", "gemini:gemini-3.5-flash-lite", "gemini:gemini-4-neon"):
@@ -1985,7 +2086,9 @@ class SettingsDialog(QDialog):
         def _on_open_mem_dir() -> None:
             AGENT_DIR.mkdir(parents=True, exist_ok=True)
             try:
-                os.startfile(str(AGENT_DIR))
+                from .platform_utils import open_path_in_os
+
+                open_path_in_os(AGENT_DIR)
             except Exception:
                 pass
 
@@ -2039,6 +2142,11 @@ class SettingsDialog(QDialog):
         self._accent_box.setCurrentIndex(0)
 
     def updated_settings(self) -> AppSettings:
+        raw_key = self._api_key.text().strip()
+        if raw_key:
+            from .settings import save_gemini_api_key
+
+            save_gemini_api_key(raw_key)
         return AppSettings(
             default_mode=str(self._default_mode.currentData() or "live"),
             hotkey=self._hotkey.text().strip() or "Ctrl+Alt+Space",

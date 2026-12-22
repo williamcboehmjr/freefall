@@ -4,16 +4,22 @@ from __future__ import annotations
 
 import concurrent.futures
 import ctypes
-import ctypes.wintypes
 import os
 import queue
+import sys
 import threading
 import time
 from typing import Any
 
-import win32con
-import win32gui
-import win32process
+if sys.platform == "win32":
+    import ctypes.wintypes
+    import win32con
+    import win32gui
+    import win32process
+else:
+    win32con = None  # type: ignore[assignment]
+    win32gui = None  # type: ignore[assignment]
+    win32process = None  # type: ignore[assignment]
 
 from freefall.types import DisplayGeometry, Frame
 
@@ -324,3 +330,7 @@ class WindowsUIAProvider:
             except Exception:
                 continue
         return out
+
+
+if sys.platform == "darwin":
+    from .mac_ax import MacOSAXProvider as WindowsUIAProvider  # type: ignore[assignment]  # noqa: F401,E402

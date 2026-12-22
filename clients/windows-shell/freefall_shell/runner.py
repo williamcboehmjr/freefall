@@ -87,20 +87,9 @@ class FreefallRunner(QObject):
         with self._lock:
             proc = self._proc
         if proc is not None and proc.poll() is None:
-            try:
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                    timeout=1.5,
-                )
-            except Exception:
-                pass
-            try:
-                proc.kill()
-            except Exception:
-                pass
+            from .platform_utils import kill_process_tree
+
+            kill_process_tree(proc)
         self.log_entry.emit("warn", "Kill switch triggered: stopped Freefall.")
 
     def _run_loop(self, task: str, settings: AppSettings) -> None:
@@ -276,7 +265,13 @@ class FreefallRunner(QObject):
         last_turn = 0
 
         try:
-            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            from .platform_utils import subprocess_creation_flags
+
+            popen_kwargs: dict[str, Any] = {}
+            if sys.platform == "win32":
+                popen_kwargs["creationflags"] = subprocess_creation_flags()
+            else:
+                popen_kwargs["start_new_session"] = True
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
@@ -288,7 +283,7 @@ class FreefallRunner(QObject):
                 bufsize=1,
                 env=env,
                 cwd=str(Path(__file__).resolve().parent.parent),
-                creationflags=creation_flags,
+                **popen_kwargs,
             )
             with self._lock:
                 self._proc = proc

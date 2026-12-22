@@ -7,7 +7,7 @@ import asyncio
 import sys
 from pathlib import Path
 
-from freefall._win32 import ensure_dpi_aware
+from .platform_utils import ensure_dpi_aware
 from freefall.brain import BrainConfig
 from freefall.brain.prompt import BACKGROUND_HINT
 from freefall.commands import MAX_TYPE_CHARS
@@ -90,7 +90,7 @@ class SmartSession(Session):
             )
         return b
 
-    async def plan(self, b, t):
+    async def plan(self, b, t, routine=None):
         try:
             await self.publish_tasks()
             await self.label("Thinking")

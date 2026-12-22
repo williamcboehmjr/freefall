@@ -347,6 +347,10 @@ class LiveAgent:
             # Wait out the gap, but wake early when the user starts talking.
             while (wait := self.frame_gap() - (time.monotonic() - last_sent)) > 0:
                 await asyncio.sleep(min(wait, 0.1))
+            job = getattr(self.s, "job", None)
+            if self.act_lock.locked() or (job is not None and not job.done()):
+                await asyncio.sleep(0.1)
+                continue
             f = ring.newest()
             last_seq = f.seq
             try:
@@ -507,6 +511,8 @@ class LiveAgent:
         return key
 
     async def tool_find(self, target: str = "") -> dict:
+        if self.act_lock.locked():
+            return {"ok": False, "found": False, "error": "busy: act() is running — wait for it to finish"}
         f = await self.resolver.find(target, wait_s=0.6)
         if f is None:
             return {"ok": True, "found": False, "target": target}
@@ -571,6 +577,11 @@ class LiveAgent:
             lines = [l for l in lines.splitlines() if l.strip()]
         if not lines:
             return {"ok": False, "error": "no lines"}
+        if self.act_lock.locked():
+            return {
+                "ok": False,
+                "error": "busy: another act() is still running — wait for its result and fresh screenshot before acting again",
+            }
         done: list[str] = []
         async with self.act_lock:
             # One turn for the whole batch: a typed request, an instant

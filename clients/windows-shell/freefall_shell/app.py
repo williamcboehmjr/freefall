@@ -26,6 +26,7 @@ from .memory import (
     remember_fact,
 )
 from .overlay import ScreenOverlayManager
+from .platform_utils import check_macos_input_permission
 from .run_watcher import RunsWatcher
 from .runner import FreefallRunner
 from .settings import RUNS_DIR, get_gemini_api_key, load_settings, save_settings, sync_start_on_login
@@ -168,6 +169,11 @@ class FreefallShell(QObject):
         self.hotkeys.start()
         self.runs_watcher.start()
         self.brain_bridge.start()
+        if sys.platform == "darwin" and not check_macos_input_permission(prompt=True):
+            self.panel.append_log(
+                "warn",
+                "macOS Accessibility permission missing: remove & re-add Freefall.app in System Settings > Privacy & Security > Accessibility so clicks & keys work.",
+            )
         if not minimized:
             self.pill.fade_show()
             self.panel.fade_show()
@@ -281,6 +287,7 @@ class FreefallShell(QObject):
         self.live.screenshot_updated.connect(self.panel.set_screenshot)
         self.live.delegate_requested.connect(self._start_runner_task)
         self.live.stop_delegate_requested.connect(self.runner.stop)
+        self.live.ui_control_requested.connect(self._on_ui_control)
 
         self.prompt_card.answered.connect(self._on_prompt_answered)
         self.callout.replied.connect(self._on_callout_replied)
@@ -527,6 +534,34 @@ class FreefallShell(QObject):
         self.settings.panel_collapsed = bool(state.get("panel_collapsed", False))
         save_settings(self.settings)
 
+    def _on_ui_control(self, spec: dict) -> None:
+        pos = str(spec.get("position") or "").strip().lower()
+        if pos == "hide":
+            self.panel.fade_hide()
+        elif pos == "show":
+            self.panel.fade_show()
+        elif pos in ("top-left", "top-right", "bottom-left", "bottom-right"):
+            self.pill.move_to_corner(pos)
+            self.panel.move_to_corner(pos, pill_height=self.pill.height() + 8)
+            if not self.pill.isVisible():
+                self.pill.fade_show()
+        if "collapse_log" in spec:
+            self.panel.sec_log.set_expanded(not bool(spec["collapse_log"]), animate=True)
+        if "collapse_preview" in spec:
+            self.panel.sec_preview.set_expanded(not bool(spec["collapse_preview"]), animate=True)
+        if "collapse_transcript" in spec:
+            self.panel.sec_transcript.set_expanded(not bool(spec["collapse_transcript"]), animate=True)
+        if "collapse_panel" in spec:
+            self.panel.set_collapsed(bool(spec["collapse_panel"]))
+        self._on_sections_changed(
+            {
+                "show_transcript": self.panel.sec_transcript.is_expanded,
+                "show_live_log": self.panel.sec_log.is_expanded,
+                "show_preview": self.panel.sec_preview.is_expanded,
+                "panel_collapsed": self.panel._collapsed,
+            }
+        )
+
     def _on_typed_task(self, text: str) -> None:
         clean = text.strip()
         if not clean:
@@ -597,21 +632,28 @@ class FreefallShell(QObject):
     def _kill_external_cli_runs() -> None:
         """Terminate any external gui.cli_run / freefall.cli run subprocesses immediately (leaves Brain/MCP alive)."""
         try:
-            subprocess.Popen(
-                [
-                    "powershell",
-                    "-NoProfile",
-                    "-Command",
-                    (
-                        "Get-CimInstance Win32_Process -Filter \"Name='python.exe' OR Name='pythonw.exe'\" "
-                        "| Where-Object { $_.CommandLine -match 'cli_run|freefall\\.cli\\s+run' } "
-                        "| ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
-                    ),
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
+            if sys.platform == "win32":
+                subprocess.Popen(
+                    [
+                        "powershell",
+                        "-NoProfile",
+                        "-Command",
+                        (
+                            "Get-CimInstance Win32_Process -Filter \"Name='python.exe' OR Name='pythonw.exe'\" "
+                            "| Where-Object { $_.CommandLine -match 'cli_run|freefall\\.cli\\s+run' } "
+                            "| ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+                        ),
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            else:
+                subprocess.Popen(
+                    ["pkill", "-f", r"freefall_shell\.cli_run|freefall\.cli run"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
         except Exception:
             pass
 
@@ -667,14 +709,18 @@ class FreefallShell(QObject):
     def _open_runs_folder(self) -> None:
         RUNS_DIR.mkdir(parents=True, exist_ok=True)
         try:
-            os.startfile(str(RUNS_DIR))
+            from .platform_utils import open_path_in_os
+
+            open_path_in_os(RUNS_DIR)
         except Exception:
             pass
 
     def _open_memory_folder(self) -> None:
         ensure_agent_harness(refresh_env=False)
         try:
-            os.startfile(str(AGENT_DIR))
+            from .platform_utils import open_path_in_os
+
+            open_path_in_os(AGENT_DIR)
         except Exception:
             pass
 

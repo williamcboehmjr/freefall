@@ -9,9 +9,9 @@ from io import BytesIO
 from typing import Any
 
 import httpx
-import mss
 from PIL import Image
 
+from freefall.capture.backends import make_backend
 from freefall.capture.displays import pick_display
 
 from .settings import get_gemini_api_key
@@ -23,18 +23,7 @@ VERIFY_MODEL = "gemini-3.5-flash-lite"
 def capture_display_jpeg(display_index: int = 1, max_width: int = 1280, quality: int = 74) -> bytes:
     """Capture the target display and return a downscaled JPEG byte buffer."""
     disp = pick_display(display_index)
-    region = {
-        "left": int(disp.x),
-        "top": int(disp.y),
-        "width": int(disp.width_pt),
-        "height": int(disp.height_pt),
-    }
-    with mss.MSS() as sct:
-        shot = sct.grab(region)
-    img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
-    if img.width > max_width:
-        new_h = max(1, round(img.height * max_width / img.width))
-        img = img.resize((max_width, new_h), Image.Resampling.LANCZOS)
+    img = make_backend("auto").grab(disp, max_width)
     buf = BytesIO()
     img.save(buf, format="JPEG", quality=quality)
     return buf.getvalue()

@@ -11,7 +11,6 @@ import uuid
 from io import BytesIO
 from typing import Any
 
-import mss
 import websockets
 from PIL import Image
 from PySide6.QtCore import QObject, Signal
@@ -19,7 +18,8 @@ from PySide6.QtCore import QObject, Signal
 from freefall import draw
 from freefall.act.executor import Executor
 from freefall.act.mapping import Mapping
-from freefall.act.windows import WindowsBackend
+from .platform_utils import make_live_backend as make_act_backend
+from freefall.capture.backends import make_backend
 from freefall.capture.displays import list_displays, pick_display
 from freefall.clock import SessionClock
 from freefall.commands import POINTER, Command, parse_line
@@ -54,7 +54,8 @@ class BrainClientBridge(QObject):
         self._loop: asyncio.AbstractEventLoop | None = None
         self._clock = SessionClock()
         self._killswitch = KillSwitch()
-        self._executor = Executor(WindowsBackend(), self._clock, self._killswitch, live=True)
+        self._executor = Executor(make_act_backend(), self._clock, self._killswitch, live=True)
+        self._cap_backend = make_backend("auto")
         self._seq = 0
         self._last_frame: Frame | None = None
         self._pending_confirms: dict[str, asyncio.Future] = {}
@@ -201,17 +202,8 @@ class BrainClientBridge(QObject):
                 _, _, fg_d = foreground_display()
                 if fg_d is not None:
                     disp = fg_d
-        reg = {"left": int(disp.x), "top": int(disp.y), "width": int(disp.width_pt), "height": int(disp.height_pt)}
-        with mss.MSS() as sct:
-            shot = sct.grab(reg)
-        img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
         max_edge = max(640, int(self._settings.max_edge or 1024))
-        if max(img.size) > max_edge:
-            if img.width >= img.height:
-                nw, nh = max_edge, max(1, round(img.height * max_edge / img.width))
-            else:
-                nh, nw = max_edge, max(1, round(img.width * max_edge / img.height))
-            img = img.resize((nw, nh), Image.Resampling.BILINEAR)
+        img = self._cap_backend.grab(disp, max_edge)
         buf = BytesIO()
         q = int(self._settings.jpeg_quality or 68)
         img.save(buf, format="JPEG", quality=q)

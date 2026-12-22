@@ -162,7 +162,7 @@ class SmartBrainMixin:
             return False
         return _frames_similar(self._last_click_jpeg, frame.jpeg)
 
-    async def _dispatch(self, cmd: Command, timing, frame: Frame, assessment=None) -> None:
+    async def _dispatch(self, cmd: Command, timing, frame: Frame, assessment=None, plan=None) -> None:
         self._init_smart_state()
         if not self.cfg.dry_run and not self._releasing and self._is_duplicate_click(cmd, frame):
             x, y = int(cmd.args["x"]), int(cmd.args["y"])
@@ -204,7 +204,7 @@ class SmartBrainMixin:
                 self._finish_timing(timing)
                 return
 
-        await super()._dispatch(cmd, timing, frame, assessment)
+        await super()._dispatch(cmd, timing, frame, assessment, plan)
         if timing.extra.get("verdict") == "allow" and not timing.extra.get("error"):
             if cmd.verb == "open":
                 self._last_opened_app = str(cmd.args.get("text") or "").strip().lower()

@@ -230,7 +230,7 @@ class ProviderGrounder:
         ]
         text = ""
         self.calls += 1
-        async for chunk in self.provider.stream(msgs, images=[frame], max_tokens=200):
+        async for chunk in self.provider.stream(msgs, images=[frame], max_tokens=1024):
             text += chunk
         t = getattr(self.provider, "timing", None)
         self.input_tokens += getattr(t, "input_tokens", 0) or 0

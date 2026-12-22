@@ -6,9 +6,11 @@ listen-only tap in `interrupt.py` can tell agent input from user input.
 
 from __future__ import annotations
 
+import threading
 import time
 
 from .events import OSEvent
+from .keys import KEY_CODES
 
 OUR_TAG = 0x05C7D1FE  # "freefall" marker in kCGEventSourceUserData
 
@@ -28,6 +30,13 @@ class QuartzBackend:
         self.down_flags: dict[str, int] = {}  # layer modifiers each held key was pressed with
         self._layout_fp: tuple[str, ...] | None = None
         self._char_table: dict[str, tuple[int, int]] = {}
+        if threading.current_thread() is threading.main_thread():
+            try:
+                fp_codes = (0, 6, 10, 12, 24, 29, 30, 33, 43, 50)
+                self._layout_fp = tuple(self._probe_char(code, 0) for code in fp_codes)
+                self._char_table = self._layout_table()
+            except Exception:
+                pass
 
     def _tag(self, ev) -> None:
         self.Q.CGEventSetIntegerValueField(ev, self.Q.kCGEventSourceUserData, OUR_TAG)
@@ -62,6 +71,8 @@ class QuartzBackend:
 
     def _probe_char(self, code: int, flags: int) -> str:
         """The character `code` types with `flags` on the active layout (never posted)."""
+        if threading.current_thread() is not threading.main_thread():
+            return ""
         from AppKit import NSEvent, NSEventTypeKeyDown
 
         probe = self.Q.CGEventCreateKeyboardEvent(self.source, code, True)
@@ -97,12 +108,17 @@ class QuartzBackend:
         Resolved without posting anything. Never substitutes ANSI positions
         when the layout cannot produce the character. The table is rebuilt
         when a fingerprint of the layout changes."""
-        fp_codes = (0, 6, 10, 12, 24, 29, 30, 33, 43, 50)
-        fp = tuple(self._probe_char(code, 0) for code in fp_codes)
-        if fp != self._layout_fp or not self._char_table:
-            self._char_table = self._layout_table()
-            self._layout_fp = fp
+        if threading.current_thread() is threading.main_thread():
+            fp_codes = (0, 6, 10, 12, 24, 29, 30, 33, 43, 50)
+            fp = tuple(self._probe_char(code, 0) for code in fp_codes)
+            if fp != self._layout_fp or not self._char_table:
+                self._char_table = self._layout_table()
+                self._layout_fp = fp
         stroke = self._char_table.get(key)
+        if stroke is None and threading.current_thread() is not threading.main_thread():
+            code = KEY_CODES.get(key)
+            if code is not None:
+                return (code, 0)
         if stroke is None:
             raise ValueError("unavailable key in active layout")
         return stroke

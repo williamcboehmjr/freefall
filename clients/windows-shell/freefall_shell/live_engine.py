@@ -15,13 +15,16 @@ import math
 import queue
 import re
 import struct
+import sys
 import threading
 import time
 import wave
+from contextlib import contextmanager
 from io import BytesIO
 from pathlib import Path
 from typing import Any
 
+import httpx
 import sounddevice as sd
 from PIL import Image
 from PySide6.QtCore import QObject, Signal
@@ -30,7 +33,7 @@ from freefall import draw, instant
 from freefall.act.events import plan_events
 from freefall.act.executor import Executor
 from freefall.act.mapping import Mapping
-from freefall.act.windows import WindowsBackend
+from .platform_utils import check_macos_input_permission, make_live_backend as make_act_backend
 from freefall.capture.backends import make_backend
 from freefall.capture.capturer import Capturer
 from freefall.capture.displays import cursor_position, pick_display
@@ -42,6 +45,7 @@ from freefall.config import Config
 from freefall.decide import get_decider
 from freefall.live import LiveAgent, ProviderGrounder, Resolver, make_backend as make_live_backend
 from freefall.live.agent import LIVE_PROMPT, REF, TOOLS, diff_box
+from freefall.live.base import resample_pcm16
 from freefall.live.resolve import Found, match_ax
 from freefall.safety.killswitch import KillSwitch
 from freefall.tasks import TaskStore
@@ -55,6 +59,20 @@ from .win_open import open_target, resolve_display_by_name
 LIVE_AUDIO_RATE = 24_000
 
 
+def _device_samplerate(dev: int | None, is_input: bool) -> int:
+    """Return the native device sample rate on macOS (avoids CoreAudio BT HFP/SCO glitches)."""
+    if sys.platform != "darwin":
+        return LIVE_AUDIO_RATE
+    try:
+        info = sd.query_devices(dev, "input" if is_input else "output")
+        rate = int(round(float(info.get("default_samplerate") or 0)))
+        if 8_000 <= rate <= 192_000:
+            return rate
+    except Exception:
+        pass
+    return LIVE_AUDIO_RATE
+
+
 class _AudioPlayer:
     """Non-blocking interruptible 24 kHz PCM16LE speaker output."""
 
@@ -63,6 +81,7 @@ class _AudioPlayer:
         self._stream: sd.RawOutputStream | None = None
         self._stop = False
         self._muted = False
+        self._playing = False
         self._device_name = device_name
         self._lock = threading.Lock()
         self._thread = threading.Thread(target=self._loop, daemon=True)
@@ -109,11 +128,15 @@ class _AudioPlayer:
 
     def flush(self) -> None:
         """Immediate barge-in cut: drop queued audio and abort active output buffer."""
+        drained = 0
         while not self._q.empty():
             try:
                 self._q.get_nowait()
+                drained += 1
             except queue.Empty:
                 break
+        if not (self._playing or drained > 0):
+            return
         with self._lock:
             stream = self._stream
             if stream is not None:
@@ -132,9 +155,11 @@ class _AudioPlayer:
             pass
 
     def _loop(self) -> None:
+        out_rate = LIVE_AUDIO_RATE
         try:
             dev = resolve_audio_device(self._device_name, is_input=False)
-            stream = sd.RawOutputStream(samplerate=LIVE_AUDIO_RATE, channels=1, dtype="int16", device=dev)
+            out_rate = _device_samplerate(dev, is_input=False)
+            stream = sd.RawOutputStream(samplerate=out_rate, channels=1, dtype="int16", device=dev)
             stream.start()
             with self._lock:
                 self._stream = stream
@@ -147,13 +172,17 @@ class _AudioPlayer:
                     break
                 if self._muted:
                     continue
+                self._playing = True
                 try:
-                    stream.write(chunk)
+                    out_chunk = resample_pcm16(chunk, LIVE_AUDIO_RATE, out_rate) if out_rate != LIVE_AUDIO_RATE else chunk
+                    stream.write(out_chunk)
                 except Exception:
                     try:
                         stream.start()
                     except Exception:
                         pass
+                finally:
+                    self._playing = False
         finally:
             with self._lock:
                 self._stream = None
@@ -190,6 +219,21 @@ Freefall Visual Canvas & Turn-Taking Rules:
 - Spatial Screens & Durable Memory:
   - When the user refers to a physical screen ("left screen", "middle screen", "center screen", "right screen", "main screen", or "display 2"), call `switch_screen(screen="...")` right away instead of opening Windows Display Settings.
   - When the user tells you a preference, workspace habit, or durable workflow ("remember that..."), call `remember(fact="...", category="...")` so it persists across future sessions.
+- Managing Freefall Windows (`manage_ui`):
+  - If the Freefall panel or status pill covers something on screen or the user asks to move Freefall out of the way or collapse/expand the log panel, call `manage_ui(position="top-left"|"top-right"|"bottom-left"|"bottom-right"|"hide"|"show", collapse_log=true|false, collapse_panel=true|false)`.
+- Web Search Grounding (`web_search`):
+  - If you are unsure how a setting, menu, shortcut, or UI flow works in an app or website (not already in memory/experience), ALWAYS call `web_search(query="...")` FIRST to look up exact UI steps before guessing clicks or claiming an option does not exist!
+  - After succeeding with a new workflow, save the key steps using `remember(...)` so you know it next time.
+- Delegate Multi-Step UI Tasks to Hydrogen (`task(op="delegate", text="...")`):
+  - You (`gemini-4-live`) are the voice interface; Hydrogen (`FreefallRunner`) is the hands.
+  - For ANY multi-step UI task — navigating websites, changing settings/models/thinking levels, opening dropdowns/menus, filling forms, or anything beyond a single instant `open "App"` / `switch_screen` / `manage_ui` — IMMEDIATELY call `task(op="delegate", text="<full user request with exact details>")` instead of clicking through it yourself with `act(...)`.
+  - Keep `act(...)` ONLY for instant 1-step actions (e.g. `open "Chrome"` when the user only asked to open an app) and `task(op="stop")` if the user says stop.
+  - After calling `task(op="delegate", ...)`, do NOT call `watch(...)` or `act(...)` — just stay quiet and wait for the automatic `[Freefall note]` when Hydrogen finishes.
+- Quiet / Minimal Speech (DO NOT narrate):
+  - Stay SILENT while acting or while a delegated task is running. Do NOT say "Okay", "On it", "Opening Chrome", "Clicking...", or give step-by-step updates.
+  - Only speak when: (1) the entire task is FULLY DONE (one brief sentence after receiving `[Freefall note] Delegated task ... ended` or verifying the final screen), (2) you genuinely need the user's answer/permission, or (3) the task failed/blocked and you need to explain why.
+- Action Verification (NEVER claim success without checking):
+  - A tool result of `ok` ONLY means the click/key event was dispatched — NOT that the UI changed to what the user requested. Always confirm the final state before saying it is done.
 """
 )
 
@@ -205,6 +249,73 @@ _ROLE_HINTS: tuple[tuple[str, set[str]], ...] = (
     ("bar", {"AXTextField", "AXComboBox"}),
     ("menu", {"AXMenuItem", "AXMenuBarItem"}),
 )
+
+
+_AX_FILLER_WORDS = frozenset(
+    {
+        "button",
+        "btn",
+        "field",
+        "input",
+        "textbox",
+        "dropdown",
+        "menu",
+        "item",
+        "option",
+        "link",
+        "icon",
+        "box",
+        "control",
+        "element",
+        "area",
+        "panel",
+        "window",
+        "screen",
+        "at",
+        "bottom",
+        "top",
+        "left",
+        "right",
+        "of",
+        "the",
+        "in",
+        "on",
+        "to",
+        "a",
+        "an",
+        "for",
+        "and",
+        "or",
+        "model",
+        "switch",
+        "toggle",
+    }
+)
+
+
+def _norm_words(text: str) -> list[str]:
+    out = []
+    for w in re.findall(r"[a-z0-9]+", text.lower()):
+        out.append(w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w)
+    return out
+
+
+def _ax_text_overlap_ok(target: str, cand: dict) -> bool:
+    """Reject AX matches whose meaningful words aren't actually present in the candidate text."""
+    toks = _norm_words(target)
+    meaningful = [w for w in toks if w not in _AX_FILLER_WORDS and len(w) >= 2]
+    if not meaningful:
+        meaningful = [w for w in toks if len(w) >= 2]
+    if not meaningful:
+        return False
+    cand_text = " ".join(str(cand.get(k) or "") for k in ("title", "label", "placeholder", "id", "value"))
+    cw = set(_norm_words(cand_text))
+    if not cw:
+        return False
+    hits = sum(
+        1 for w in meaningful if w in cw or any((x.startswith(w) or w.startswith(x)) for x in cw if len(x) > 2)
+    )
+    return (hits / len(meaningful)) >= 0.6
 
 
 def _explicit_roles(target: str) -> set[str] | None:
@@ -242,15 +353,15 @@ class FastResolver(Resolver):
                 if want_roles:
                     filtered = [c for c in cands if c.get("role") in want_roles]
                     if filtered:
-                        m_role = match_ax(target, filtered, threshold=0.65)
-                        if m_role:
+                        m_role = match_ax(target, filtered, threshold=0.78)
+                        if m_role and _ax_text_overlap_ok(target, m_role[0]):
                             c, s = m_role
                             self.stats["ax"] += 1
                             found = self._found(c, "ax", t0, s)
                             self._emit("uia", found.ms, target)
                             return found
-                m = match_ax(target, cands)
-                if m:
+                m = match_ax(target, cands, threshold=0.78)
+                if m and _ax_text_overlap_ok(target, m[0]):
                     c, s = m
                     self.stats["ax"] += 1
                     found = self._found(c, "ax", t0, s)
@@ -339,6 +450,39 @@ FREEFALL_LIVE_TOOLS = list(TOOLS) + [
                 },
             },
             "required": ["fact"],
+        },
+    ),
+    ToolSpec(
+        "manage_ui",
+        "Move Freefall's own floating windows out of the way on screen or collapse/expand sections of the Freefall panel.",
+        {
+            "type": "object",
+            "properties": {
+                "position": {
+                    "type": "string",
+                    "enum": ["top-left", "top-right", "bottom-left", "bottom-right", "hide", "show"],
+                    "description": "Corner to move Freefall windows to, or 'hide'/'show' the main panel",
+                },
+                "collapse_log": {"type": "boolean", "description": "True to collapse the Live Log section, False to expand it"},
+                "collapse_panel": {"type": "boolean", "description": "True to collapse the entire Freefall panel body, False to expand it"},
+                "collapse_preview": {"type": "boolean", "description": "True to collapse Screen Preview, False to expand it"},
+                "collapse_transcript": {"type": "boolean", "description": "True to collapse Transcript + Plan, False to expand it"},
+            },
+            "required": [],
+        },
+    ),
+    ToolSpec(
+        "web_search",
+        "Search Google via Gemini Search Grounding to look up how to navigate an unfamiliar app/website, change a setting, or find exact UI steps before guessing or claiming something isn't possible.",
+        {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Concise search query, e.g. 'how to change thinking level to medium in gemini.google.com'",
+                },
+            },
+            "required": ["query"],
         },
     ),
 ]
@@ -467,6 +611,7 @@ class FreefallLiveAgent(LiveAgent):
         if ev.kind in ("transcript_in", "activity", "tool_call", "turn_complete"):
             self.s.engine.mark_activity()
         if ev.kind == "transcript_in" and ev.text:
+            self.s._recent_clicks.clear()
             self.s.record_event("transcript", role="user", text=ev.text, final=bool(ev.final))
             if ev.final:
                 self.s._session_turns += 1
@@ -504,7 +649,7 @@ class FreefallLiveAgent(LiveAgent):
             self.s.engine.usage_updated.emit(payload)
 
     async def _tool(self, ev) -> None:
-        if ev.name not in ("ask", "watch", "switch_screen", "remember"):
+        if ev.name not in ("ask", "watch", "switch_screen", "remember", "manage_ui", "web_search"):
             if ev.name == "act":
                 self.s.engine.dismiss_prompt_requested.emit()
             await super()._tool(ev)
@@ -522,6 +667,10 @@ class FreefallLiveAgent(LiveAgent):
                 result = await self.tool_switch_screen(**ev.args)
             elif ev.name == "remember":
                 result = await self.tool_remember(**ev.args)
+            elif ev.name == "manage_ui":
+                result = await self.tool_manage_ui(**ev.args)
+            elif ev.name == "web_search":
+                result = await self.tool_web_search(**ev.args)
             else:
                 result = await self.tool_watch(**ev.args)
         except asyncio.CancelledError:
@@ -557,6 +706,73 @@ class FreefallLiveAgent(LiveAgent):
         self.s.engine.log_entry.emit("done", msg)
         self.s._session_worked.append(msg[:80])
         return {"ok": True, "note": msg}
+
+    async def tool_manage_ui(
+        self,
+        position: str | None = None,
+        collapse_log: bool | None = None,
+        collapse_panel: bool | None = None,
+        collapse_preview: bool | None = None,
+        collapse_transcript: bool | None = None,
+    ) -> dict:
+        spec: dict[str, Any] = {}
+        if position is not None:
+            spec["position"] = str(position)
+        if collapse_log is not None:
+            spec["collapse_log"] = bool(collapse_log)
+        if collapse_panel is not None:
+            spec["collapse_panel"] = bool(collapse_panel)
+        if collapse_preview is not None:
+            spec["collapse_preview"] = bool(collapse_preview)
+        if collapse_transcript is not None:
+            spec["collapse_transcript"] = bool(collapse_transcript)
+        self.s.engine.ui_control_requested.emit(spec)
+        self.s.engine.log_entry.emit("meta", f"UI adjusted: {spec or 'no-op'}")
+        return {"ok": True, "applied": spec}
+
+    async def tool_web_search(self, query: str = "") -> dict:
+        q = str(query or "").strip()
+        if not q:
+            return {"ok": False, "error": "web_search requires a non-empty query"}
+        key = get_gemini_api_key()
+        if not key:
+            return {"ok": False, "error": "GEMINI_API_KEY is not configured"}
+        self.s.engine.log_entry.emit("plan", f"Search grounding: {q}")
+        url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent"
+        payload = {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "text": (
+                                "Look up accurate, up-to-date UI instructions for this computer-use query "
+                                "and give concise step-by-step clicks/menus:\n"
+                                f"{q}"
+                            )
+                        }
+                    ],
+                }
+            ],
+            "tools": [{"google_search": {}}],
+            "generationConfig": {"maxOutputTokens": 1024, "thinkingConfig": {"thinkingLevel": "low"}},
+        }
+        try:
+            async with httpx.AsyncClient(timeout=20.0) as cli:
+                resp = await cli.post(url, params={"key": key}, json=payload)
+            if resp.status_code >= 400:
+                return {"ok": False, "error": f"HTTP {resp.status_code}: {resp.text[:180]}"}
+            data = resp.json()
+            cand = (data.get("candidates") or [{}])[0]
+            parts = (cand.get("content") or {}).get("parts") or []
+            answer = "\n".join(str(p.get("text") or "") for p in parts if not p.get("thought") and p.get("text")).strip()
+            gm = cand.get("groundingMetadata") or {}
+            queries = list(gm.get("webSearchQueries") or [])[:4]
+            self.s.engine.log_entry.emit("done", f"Search result ({len(answer)} chars)")
+            self.s._session_worked.append(f"web_search: {q[:60]}")
+            return {"ok": True, "answer": answer[:1800], "queries": queries}
+        except Exception as exc:
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:180]}
 
     async def tool_draw(self, lines: list[str] | str = ()) -> dict:
         """Allow up to 32 drawing lines per call for freehand sketches and boards."""
@@ -696,14 +912,17 @@ class _LocalLiveSession:
         self.ring = FrameRing(8)
         self.tasks = TaskStore()
         self.killswitch = KillSwitch()
-        self.executor = Executor(WindowsBackend(), self.clock, self.killswitch, live=True)
+        self.executor = Executor(make_act_backend(), self.clock, self.killswitch, live=True)
         self.uia = WindowsUIAProvider() if settings.use_uia else None
         self.live: LiveAgent | None = None
         self.job: asyncio.Task | None = None
+        self._acting = False
+        self._acting_owner: asyncio.Task | None = None
         self._delegate_done: asyncio.Event | None = None
         self._delegate_note: str = ""
         self._stopped_ids: set[int] = set()
         self._last_spoken_open: tuple[str, float] | None = None
+        self._recent_clicks: list[tuple[int, int, float]] = []
         self._session_start_t = time.monotonic()
         self._session_turns = 0
         self._last_user_task = ""
@@ -721,14 +940,14 @@ class _LocalLiveSession:
 
     def _start_capturer(self, disp) -> Capturer:
         return Capturer(
-            make_backend("mss"),
+            make_backend("auto"),
             disp,
             self.clock,
             self.ring,
             fps=max(1.0, float(self.settings.fps)),
             max_edge=int(self.settings.max_edge),
             jpeg_quality=int(self.settings.jpeg_quality),
-            gate=ChangeGate(float(self.settings.change_threshold), 2.0),
+            gate=ChangeGate(min(float(self.settings.change_threshold), 0.2), 0.4),
         ).start()
 
     def switch_to_display(self, cur, reason: str = "") -> None:
@@ -872,6 +1091,22 @@ class _LocalLiveSession:
         if kind == 3 and payload:
             self.engine.play_audio(payload)
 
+    @contextmanager
+    def live_turn(self):
+        """Hold the acting turn for an entire Live `act` / `draw` batch."""
+        owner = asyncio.current_task()
+        if self._acting and self._acting_owner is owner:
+            yield True
+            return
+        if self._acting or (self.job is not None and not self.job.done()):
+            yield False
+            return
+        self._acting, self._acting_owner = True, owner
+        try:
+            yield True
+        finally:
+            self._acting, self._acting_owner = False, None
+
     async def live_act(self, lines: list[str]) -> list[str]:
         if self.killswitch.stopped:
             return ["stopped by kill switch"]
@@ -883,6 +1118,7 @@ class _LocalLiveSession:
         self.engine.screenshot_updated.emit(frame.jpeg)
         mapping = Mapping.for_frame(frame)
         results: list[str] = []
+        did_ui_action = False
 
         for raw in lines:
             if self.killswitch.stopped:
@@ -928,6 +1164,34 @@ class _LocalLiveSession:
                     break
                 continue
 
+            if cmd.verb not in {"open", "wait", "say", "note", "done"} and not check_macos_input_permission(prompt=False):
+                msg = (
+                    "macOS Accessibility / Post Events permission not granted to Freefall.app "
+                    "(remove and re-add Freefall in System Settings > Privacy & Security > Accessibility)"
+                )
+                results.append(f"{cmd.raw} (error: {msg})")
+                self.record_event("act", raw=cmd.raw, ok=False, error=msg)
+                self.engine.log_entry.emit("warn", msg)
+                break
+
+            if cmd.verb == "click" and "x" in cmd.args and "y" in cmd.args:
+                cx, cy = int(cmd.args["x"]), int(cmd.args["y"])
+                now_t = time.monotonic()
+                self._recent_clicks = [(rx, ry, rt) for rx, ry, rt in self._recent_clicks if now_t - rt <= 25.0][-6:]
+                recent_same = [1 for rx, ry, _ in self._recent_clicks[-2:] if abs(cx - rx) <= 18 and abs(cy - ry) <= 18]
+                if len(recent_same) >= 2:
+                    msg = (
+                        f"skipped duplicate click near ({cx}, {cy}) — inspect the fresh screen frame and "
+                        "click a different menu item or coordinate"
+                    )
+                    results.append(f"{cmd.raw} ({msg})")
+                    self.record_event("act", raw=cmd.raw, ok=False, error="duplicate_click_blocked")
+                    self.engine.log_entry.emit("warn", f"{cmd.raw}: {msg}")
+                    break
+                self._recent_clicks.append((cx, cy, now_t))
+            elif cmd.verb in {"type", "press", "open", "scroll", "double", "drag"}:
+                self._recent_clicks.clear()
+
             # Flash target ring on overlay right before clicking/moving
             if cmd.verb in POINTER:
                 px = cmd.args.get("x", cmd.args.get("x1"))
@@ -946,6 +1210,16 @@ class _LocalLiveSession:
                 self.engine.log_entry.emit("warn", f"{cmd.raw} failed: {res.error}")
                 break
             results.append(f"{cmd.raw} (ok)")
+            if cmd.verb in {"click", "double", "press", "type", "scroll"}:
+                did_ui_action = True
+
+        if did_ui_action and self.live is not None:
+            await asyncio.sleep(0.30)
+            fresh = self.ring.newest()
+            if fresh is not None:
+                await self.live.backend.send_frame(fresh)
+                self.engine.screenshot_updated.emit(fresh.jpeg)
+            self.live.refs.clear()
 
         if self.engine.is_live:
             self.engine.state_changed.emit("listening")
@@ -1016,6 +1290,7 @@ class LiveSessionEngine(QObject):
     screenshot_updated = Signal(bytes)
     delegate_requested = Signal(str)
     stop_delegate_requested = Signal()
+    ui_control_requested = Signal(dict)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -1030,12 +1305,13 @@ class LiveSessionEngine(QObject):
         self._mic_muted = False
         self._lock = threading.Lock()
         self._last_scroll: tuple[float, int, int] | None = None
-        self._instant_backend = WindowsBackend()
+        self._instant_backend = make_act_backend()
         self._instant_clock = SessionClock()
         self._last_activity_t = time.monotonic()
         self._last_speech_t = 0.0
         self._silence_gate = True
-        self._vad_threshold = 0.008
+        self._vad_threshold = 0.004
+        self._in_rate = LIVE_AUDIO_RATE
         self._idle_timeout_s = 300.0
         self._sent_chunks = 0
         self._gated_chunks = 0
@@ -1229,14 +1505,14 @@ class LiveSessionEngine(QObject):
                         if not self._is_live or self._session is None or self._session.live is None:
                             return
                         chunk = pcm[off : off + chunk_bytes]
-                        self._session.live.feed_audio(chunk)
+                        self._feed_audio_threadsafe(self._session, chunk)
                         time.sleep(0.035)
                     # Trailing 600 ms silence to trigger Gemini Live VAD end-of-speech
                     silence = b"\x00" * chunk_bytes
                     for _ in range(15):
                         if not self._is_live or self._session is None or self._session.live is None:
                             return
-                        self._session.live.feed_audio(silence)
+                        self._feed_audio_threadsafe(self._session, silence)
                         time.sleep(0.035)
                 finally:
                     self._mic_muted = was_muted
@@ -1250,11 +1526,13 @@ class LiveSessionEngine(QObject):
         self._stop_mic()
         try:
             dev = resolve_audio_device(self._input_device, is_input=True)
+            self._in_rate = _device_samplerate(dev, is_input=True)
+            block = max(256, int(round(self._in_rate * 0.04)))
             self._in_stream = sd.RawInputStream(
-                samplerate=LIVE_AUDIO_RATE,
+                samplerate=self._in_rate,
                 channels=1,
                 dtype="int16",
-                blocksize=960,  # 40 ms @ 24 kHz
+                blocksize=block,  # 40 ms @ native device rate
                 device=dev,
                 callback=self._mic_callback,
             )
@@ -1272,6 +1550,19 @@ class LiveSessionEngine(QObject):
             except Exception:
                 pass
 
+    def _feed_audio_threadsafe(self, sess: _LocalLiveSession, raw: bytes) -> None:
+        live = sess.live
+        if live is None:
+            return
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(live.feed_audio, raw)
+                return
+            except RuntimeError:
+                return
+        live.feed_audio(raw)
+
     def process_mic_pcm(self, raw: bytes, now: float | None = None) -> bool:
         """Compute level and apply local silence gate; returns True if forwarded."""
         if not raw or len(raw) < 2:
@@ -1286,13 +1577,14 @@ class LiveSessionEngine(QObject):
             if rms >= self._vad_threshold:
                 self._last_speech_t = t_now
                 self._last_activity_t = t_now
-            elif (t_now - self._last_speech_t) > 1.2:
+            elif (t_now - self._last_speech_t) > 1.5:
                 self._gated_chunks += 1
                 return False
 
         sess = self._session
         if sess is not None and sess.live is not None:
-            sess.live.feed_audio(raw)
+            pcm_24k = resample_pcm16(raw, self._in_rate, LIVE_AUDIO_RATE) if self._in_rate != LIVE_AUDIO_RATE else raw
+            self._feed_audio_threadsafe(sess, pcm_24k)
         self._sent_chunks += 1
         return True
 
