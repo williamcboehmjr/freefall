@@ -578,6 +578,8 @@ class FreefallPanel(QWidget):
         ("Hydrogen", "gemini:gemini-4-hydrogen"),
         ("Flash-Lite", "gemini:gemini-3.5-flash-lite"),
         ("Neon", "gemini:gemini-4-neon"),
+        ("Gemma4 12B (Local)", "ollama:gemma4:12b"),
+        ("Qwen3-VL 8B (Local)", "ollama:qwen3-vl:8b"),
     )
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -1732,7 +1734,13 @@ class SettingsDialog(QDialog):
         )
         self._model = QComboBox()
         self._model.setEditable(True)
-        for m in ("gemini:gemini-4-hydrogen", "gemini:gemini-3.5-flash-lite", "gemini:gemini-4-neon"):
+        for m in (
+            "gemini:gemini-4-hydrogen",
+            "gemini:gemini-3.5-flash-lite",
+            "gemini:gemini-4-neon",
+            "ollama:gemma4:12b",
+            "ollama:qwen3-vl:8b",
+        ):
             self._model.addItem(m)
         self._model.setCurrentText(s.provider)
         f_mod.addRow("Planner model", self._model)
@@ -1746,7 +1754,13 @@ class SettingsDialog(QDialog):
 
         self._grounder = QComboBox()
         self._grounder.setEditable(True)
-        for g in ("gemini:gemini-3.5-flash-lite", "gemini-computer-use:gemini-3.5-flash-lite", "gemini:gemini-4-hydrogen"):
+        for g in (
+            "gemini:gemini-3.5-flash-lite",
+            "gemini-computer-use:gemini-3.5-flash-lite",
+            "gemini:gemini-4-hydrogen",
+            "ollama:gemma4:12b",
+            "ollama:qwen3-vl:8b",
+        ):
             self._grounder.addItem(g)
         self._grounder.setCurrentText(s.grounder)
         f_mod.addRow("Click grounder", self._grounder)
