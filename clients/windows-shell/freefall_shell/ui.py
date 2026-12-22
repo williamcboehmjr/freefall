@@ -6,6 +6,7 @@ import html
 import os
 import re
 import sys
+from pathlib import Path
 
 from PySide6.QtCore import (
     QEasingCurve,
@@ -85,42 +86,72 @@ def _rgba(hex_color: str, alpha: float) -> str:
     return f"rgba({c.red()}, {c.green()}, {c.blue()}, {alpha:.2f})"
 
 
+_ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+_CHEVRON_DOWN_SVG = (_ASSETS_DIR / "chevron_down.svg").as_posix()
+_CHECK_WHITE_SVG = (_ASSETS_DIR / "check_white.svg").as_posix()
+
+
 def build_qss(accent_hex: str = "#6366F1") -> str:
     ac, _ = _accent_pair(accent_hex)
     return f"""
 * {{
-    font-family: "Segoe UI Variable", "Segoe UI", sans-serif;
+    font-family: "-apple-system", "SF Pro Text", "Segoe UI Variable", "Segoe UI", sans-serif;
     color: #F4F5F8;
 }}
 QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {{
     background-color: rgba(255, 255, 255, 0.055);
-    border: 1px solid rgba(255, 255, 255, 0.11);
+    border: 1px solid rgba(255, 255, 255, 0.14);
     border-radius: 9px;
-    padding: 7px 11px;
+    padding: 4px 10px;
+    min-height: 24px;
     font-size: 12px;
     color: #F4F5F8;
     selection-background-color: {ac};
+}}
+QComboBox {{
+    padding: 4px 32px 4px 10px;
+}}
+QComboBox QLineEdit {{
+    background-color: transparent;
+    border: none;
+    padding: 0 2px 0 0;
+    margin: 0;
+    min-height: 0;
 }}
 QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {{
     border: 1px solid {ac};
     background-color: {_rgba(ac, 0.10)};
 }}
 QComboBox::drop-down {{
-    border: none;
-    width: 22px;
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
+    width: 28px;
+    border-left: 1px solid rgba(255, 255, 255, 0.12);
+    border-top-right-radius: 8px;
+    border-bottom-right-radius: 8px;
+    background-color: rgba(255, 255, 255, 0.05);
+}}
+QComboBox::drop-down:hover {{
+    background-color: rgba(255, 255, 255, 0.12);
+}}
+QComboBox::down-arrow {{
+    image: url("{_CHEVRON_DOWN_SVG}");
+    width: 12px;
+    height: 12px;
 }}
 QComboBox QAbstractItemView {{
     background-color: #131620;
     border: 1px solid rgba(255, 255, 255, 0.14);
     selection-background-color: {ac};
     color: #F4F5F8;
+    padding: 4px;
 }}
 QPlainTextEdit {{
     background-color: rgba(255, 255, 255, 0.03);
     border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 10px;
     padding: 8px 10px;
-    font-family: "Cascadia Mono", "Consolas", monospace;
+    font-family: "SF Mono", "Menlo", "Cascadia Mono", "Consolas", monospace;
     font-size: 11px;
     color: #D6DBE8;
 }}
@@ -151,6 +182,7 @@ QCheckBox::indicator {{
 QCheckBox::indicator:checked {{
     background: {ac};
     border-color: {ac};
+    image: url("{_CHECK_WHITE_SVG}");
 }}
 """
 
@@ -945,9 +977,9 @@ class FreefallPanel(QWidget):
         ac, hov = _accent_pair(accent_hex)
         self.setStyleSheet(build_qss(ac))
         self._model_btn.setStyleSheet(
-            f"QPushButton {{ background: {_rgba(ac, 0.16)}; border: 1px solid {_rgba(ac, 0.34)}; "
-            f"border-radius: 8px; padding: 0 8px; font-size: 10px; font-weight: 600; color: #D8DDFB; }}"
-            f"QPushButton:hover {{ background: {_rgba(ac, 0.28)}; }}"
+            f"QPushButton {{ background: {_rgba(ac, 0.18)}; border: 1px solid {_rgba(ac, 0.38)}; "
+            f"border-radius: 8px; padding: 0 9px; font-size: 11px; font-weight: 600; color: #E2E6FD; }}"
+            f"QPushButton:hover {{ background: {_rgba(ac, 0.30)}; }}"
         )
         self._style_transport(self._state)
         self._tx_box.setStyleSheet(
@@ -1922,7 +1954,7 @@ class SettingsDialog(QDialog):
             }}
             """
         )
-        self.setFixedSize(630, 495)
+        self.setFixedSize(780, 620)
         from PySide6.QtGui import QGuiApplication
 
         scr = QGuiApplication.primaryScreen()
@@ -1971,7 +2003,7 @@ class SettingsDialog(QDialog):
         )
         cancel_btn.clicked.connect(self.reject)
 
-        save_btn = QPushButton("Save & Apply")
+        save_btn = QPushButton("Save && Apply")
         save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         save_btn.setStyleSheet(
             f"QPushButton {{ background: {ac}; border: none; border-radius: 8px; padding: 7px 18px; "
@@ -2002,6 +2034,7 @@ class SettingsDialog(QDialog):
 
         form = QFormLayout()
         form.setSpacing(10)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         vbox.addLayout(form)
         vbox.addStretch(1)
@@ -2063,13 +2096,22 @@ class SettingsDialog(QDialog):
         key_lay.setContentsMargins(0, 0, 0, 0)
         key_lay.setSpacing(6)
         self._api_key = QLineEdit()
+        self._api_key.setMinimumHeight(32)
+        self._api_key.setMaximumHeight(34)
         self._api_key.setEchoMode(QLineEdit.EchoMode.Password)
         self._api_key.setPlaceholderText(
             "Saved (leave blank to keep current key)" if has_key else "Paste Google AI Studio key (AIza...)"
         )
         btn_show_key = QPushButton("Show")
         btn_show_key.setCheckable(True)
-        btn_show_key.setFixedWidth(54)
+        btn_show_key.setFixedSize(58, 32)
+        btn_show_key.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_show_key.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.14); "
+            "border-radius: 8px; font-size: 11px; color: #DCE0EC; padding: 0 8px; }"
+            "QPushButton:hover { background: rgba(255,255,255,0.13); color: #FFFFFF; }"
+            "QPushButton:checked { background: rgba(255,255,255,0.16); color: #FFFFFF; }"
+        )
 
         def _toggle_key_vis(checked: bool) -> None:
             self._api_key.setEchoMode(QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password)
@@ -2089,10 +2131,12 @@ class SettingsDialog(QDialog):
 
         self._model = QComboBox()
         self._model.setEditable(True)
+        self._model.setMinimumWidth(260)
         f_mod.addRow("Planner / Vision model", self._model)
 
         self._live_model = QComboBox()
         self._live_model.setEditable(True)
+        self._live_model.setMinimumWidth(260)
         for lm in ("gemini-4-live", "gemini-3.8-live"):
             self._live_model.addItem(lm)
         self._live_model.setCurrentText(s.live_model)
@@ -2100,14 +2144,19 @@ class SettingsDialog(QDialog):
 
         self._grounder = QComboBox()
         self._grounder.setEditable(True)
+        self._grounder.setMinimumWidth(260)
         f_mod.addRow("Click grounder", self._grounder)
 
         self._ollama_url = QLineEdit(getattr(s, "ollama_base_url", "") or "http://127.0.0.1:11434")
+        self._ollama_url.setMinimumWidth(260)
         self._ollama_url.setPlaceholderText("http://127.0.0.1:11434 (or LAN IP, e.g. http://192.168.0.2:11434)")
         f_mod.addRow("Ollama server URL", self._ollama_url)
 
         ref_row = QHBoxLayout()
         ref_row.setContentsMargins(0, 0, 0, 0)
+        self._ollama_status = QLabel("")
+        self._ollama_status.setStyleSheet("font-size: 11px; color: #8A93AA;")
+        ref_row.addWidget(self._ollama_status)
         ref_row.addStretch(1)
         self._refresh_ollama_btn = QPushButton("↻  Refresh Ollama models")
         self._refresh_ollama_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -2214,6 +2263,8 @@ class SettingsDialog(QDialog):
         for wm in ("large-v3-turbo", "distil-large-v3", "medium.en", "small.en", "base.en", "tiny.en"):
             self._stt_model.addItem(wm)
         self._stt_model.setCurrentText(getattr(s, "stt_model", "large-v3-turbo"))
+        if self._stt_model.lineEdit() is not None:
+            self._stt_model.lineEdit().setCursorPosition(0)
         f_aud.addRow("Whisper model", self._stt_model)
 
         self._tts_voice = QComboBox()
@@ -2398,6 +2449,13 @@ class SettingsDialog(QDialog):
         if hasattr(self, "_refresh_ollama_btn"):
             self._refresh_ollama_btn.setToolTip(f"Re-query installed models from {get_ollama_base_url(ollama_url)}")
         local = [f"ollama:{name}" for name in list_ollama_models(ollama_url)]
+        if hasattr(self, "_ollama_status"):
+            if local:
+                self._ollama_status.setText(f"{len(local)} Ollama models loaded")
+                self._ollama_status.setStyleSheet("font-size: 11px; font-weight: 600; color: #34D399;")
+            else:
+                self._ollama_status.setText("Ollama unreachable")
+                self._ollama_status.setStyleSheet("font-size: 11px; font-weight: 600; color: #F59E0B;")
         planner_items = [
             "gemini:gemini-4-hydrogen",
             "gemini:gemini-3.5-flash-lite",
@@ -2557,6 +2615,9 @@ class TrayController:
         )
         self._menu = menu
         self.act_listen = QAction("Toggle Freefall Live", menu)
+        self.model_menu = menu.addMenu("Model")
+        self._app_obj = app_obj
+        self.model_menu.aboutToShow.connect(self._populate_model_menu)
         self.act_show_hide = QAction("Show / Hide Freefall", menu)
         self.act_toggle_log = QAction("Show / Hide Live Log", menu)
         self.act_pen = QAction("Toggle Screen Pen", menu)
@@ -2571,6 +2632,7 @@ class TrayController:
         self.act_quit = QAction("Quit Freefall", menu)
 
         menu.addAction(self.act_listen)
+        menu.addMenu(self.model_menu)
         menu.addAction(self.act_show_hide)
         menu.addAction(self.act_toggle_log)
         menu.addSeparator()
@@ -2588,6 +2650,27 @@ class TrayController:
 
         self.tray.setContextMenu(menu)
         self.tray.show()
+
+    def _populate_model_menu(self) -> None:
+        self.model_menu.clear()
+        cur = (getattr(self._app_obj.settings, "provider", "") or "").strip()
+        for label, spec in FreefallPanel._MODELS:
+            act = QAction(label, self.model_menu)
+            act.setCheckable(True)
+            act.setChecked(spec == cur)
+            act.triggered.connect(lambda _c=False, sp=spec: self._app_obj._on_model_changed(sp))
+            self.model_menu.addAction(act)
+        local_models = list_ollama_models(getattr(self._app_obj.settings, "ollama_base_url", None))
+        if local_models:
+            self.model_menu.addSeparator()
+            for name in local_models:
+                spec = f"ollama:{name}"
+                act = QAction(FreefallPanel._format_model_label(spec), self.model_menu)
+                act.setCheckable(True)
+                act.setChecked(spec == cur)
+                act.setToolTip(spec)
+                act.triggered.connect(lambda _c=False, sp=spec: self._app_obj._on_model_changed(sp))
+                self.model_menu.addAction(act)
 
     def set_accent(self, accent_hex: str) -> None:
         self._accent = accent_hex

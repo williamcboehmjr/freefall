@@ -12,7 +12,7 @@ import sys
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QEvent, QObject, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
@@ -209,6 +209,10 @@ class FreefallShell(QObject):
             if control_port
             else None
         )
+        if sys.platform == "darwin":
+            self._reactivate_filter = _ReactivateFilter(self)
+            app.installEventFilter(self._reactivate_filter)
+
         if self._bridge is not None:
             self._bridge.command_received.connect(self._on_control_cmd)
 
@@ -964,6 +968,24 @@ class FreefallShell(QObject):
             self._bridge.close()
         threading.Timer(1.0, lambda: os._exit(0)).start()
         self.app.quit()
+
+
+class _ReactivateFilter(QObject):
+    """Bring hidden Freefall windows back when the user reopens the app on macOS."""
+
+    def __init__(self, shell: FreefallShell) -> None:
+        super().__init__(shell)
+        self._shell = shell
+
+    def eventFilter(self, obj, event) -> bool:
+        if (
+            event.type() == QEvent.Type.ApplicationActivate
+            and self._shell._settings_dlg is None
+            and not self._shell.pill.isVisible()
+            and not self._shell.panel.isVisible()
+        ):
+            self._shell._show_all()
+        return False
 
 
 def main(argv: list[str] | None = None) -> int:
