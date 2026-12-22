@@ -21,10 +21,19 @@ from freefall.server.session import Session, failure_message, history_hint, log,
 
 from .decisions import GeminiDecider
 from .memory import record_experience_async
+from .noca_engine import NocaOrchestrator, SessionComputerAdapter
 from .noca_hybrid import CompactStepLedger, HybridPlanner, NocaHybridOrchestrator
 from .settings import FREEFALL_TOML_PATH, RUNS_DIR, apply_ollama_env, get_gemini_api_key, load_settings
 from .smart_brain import OllamaPointer, SmartSessionBrain
 from freefall.decide.local import LocalDecider
+from freefall.safety.killswitch import KillSwitch
+
+
+class _NocaStopHandle:
+    """Minimal stop handle matching Session.planning.killswitch for freefall_stop."""
+
+    def __init__(self) -> None:
+        self.killswitch = KillSwitch()
 
 
 class SmartSession(Session):
@@ -136,6 +145,55 @@ class SmartSession(Session):
                         f"{getattr(b.provider, 'vendor', '')}:{getattr(b.provider, 'model', '')}".strip(":")
                         or self.cfg.provider
                     )
+                    if self.mode != "guide" and active_provider.strip().lower().startswith("ollama:"):
+                        runs_path = Path(self.cfg.runs_dir) if getattr(self.cfg, "runs_dir", "") else RUNS_DIR
+                        stop_handle = _NocaStopHandle()
+                        orch_noca = NocaOrchestrator(
+                            provider=active_provider,
+                            ollama_base_url=ollama_url,
+                            computer=SessionComputerAdapter(self),
+                            runs_dir=runs_path,
+                        )
+                        async with asyncio.timeout(self.cfg.max_seconds):
+                            self.planning = stop_handle
+                            try:
+                                res = await orch_noca.run(
+                                    t.title,
+                                    cancel_fn=lambda: stop_handle.killswitch.stopped,
+                                    on_log=lambda k, m: log(f"task {t.id} [{k}] {m}"),
+                                )
+                            finally:
+                                self.planning = None
+                        record_experience_async(
+                            task=t.title,
+                            status="done" if res.status == "succeeded" else res.status,
+                            lesson=res.summary,
+                            turns=len(res.steps),
+                            commands=sum(o.tool_calls for o in res.outcomes),
+                            duration_s=res.duration_s,
+                            worked=[f"{o.profile}: {o.conclusion}" for o in res.outcomes if o.status == "completed"],
+                            failed=[f"{o.profile}: {o.conclusion}" for o in res.outcomes if o.status != "completed"],
+                            source="noca-engine",
+                        )
+                        if res.status == "succeeded":
+                            self.remember(t, res.summary)
+                            self.tasks.note(res.summary, t.id)
+                            log(f"task {t.id} noca succeeded ({res.model}, {res.duration_s:.2f}s): {res.summary}")
+                        elif res.status == "asked":
+                            q_msg = res.question or res.summary
+                            self.remember(t, q_msg)
+                            self.tasks.note(q_msg, t.id)
+                            await self.emit("say", text=q_msg)
+                        else:
+                            self.tasks.note(res.summary, t.id)
+                            self.stopped.add(t.id)
+                            log(f"task {t.id} noca {res.status} ({res.model}, {res.duration_s:.2f}s): {res.summary}")
+                            await self.emit("error", code=res.status, message=res.summary)
+                        self.tasks.done(t.id)
+                        self.current = None
+                        await self.publish_tasks()
+                        await self.label("Listening")
+                        return
                     planned_steps = await asyncio.to_thread(
                         HybridPlanner.plan, t.title, active_provider, ollama_url
                     )

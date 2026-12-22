@@ -136,6 +136,38 @@ class FreefallRunner(QObject):
 
     def _run_hybrid_loop(self, task: str, settings: AppSettings) -> None:
         try:
+            if str(settings.provider or "").strip().lower().startswith("ollama:"):
+                import asyncio
+                from .noca_engine import LocalComputerAdapter, NocaOrchestrator
+
+                self.state_changed.emit("thinking")
+                self.log_entry.emit("task", task)
+                orch_noca = NocaOrchestrator(
+                    provider=settings.provider,
+                    ollama_base_url=getattr(settings, "ollama_base_url", None),
+                    computer=LocalComputerAdapter(
+                        display=settings.display,
+                        max_edge=settings.max_edge,
+                        jpeg_quality=settings.jpeg_quality,
+                        live=(settings.default_mode != "dry-run"),
+                    ),
+                    runs_dir=RUNS_DIR,
+                )
+                noca_res = asyncio.run(
+                    orch_noca.run(
+                        task,
+                        cancel_fn=lambda: self._cancel,
+                        on_log=lambda k, m: self.log_entry.emit(k, m),
+                        on_checklist=lambda items: self.checklist_updated.emit(items),
+                        on_state=lambda st: self.state_changed.emit(st),
+                        on_screenshot=lambda jpg: self.screenshot_updated.emit(jpg),
+                    )
+                )
+                ok = noca_res.status == "succeeded"
+                self.state_changed.emit("idle")
+                self.finished.emit(ok, noca_res.summary, [] if ok else [noca_res.summary])
+                return
+
             from .noca_hybrid import NocaHybridOrchestrator, StepEvidence, StepSpec
 
             self.state_changed.emit("thinking")
