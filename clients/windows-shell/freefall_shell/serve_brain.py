@@ -23,7 +23,7 @@ from .decisions import GeminiDecider
 from .memory import record_experience_async
 from .noca_hybrid import CompactStepLedger, HybridPlanner, NocaHybridOrchestrator
 from .settings import FREEFALL_TOML_PATH, RUNS_DIR, apply_ollama_env, get_gemini_api_key, load_settings
-from .smart_brain import SmartSessionBrain
+from .smart_brain import OllamaPointer, SmartSessionBrain
 from freefall.decide.local import LocalDecider
 
 
@@ -46,6 +46,21 @@ class SmartSession(Session):
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
         sink.held.keys = list(self.state.get("held", []))
         guide = self.mode == "guide"
+        ptr = None if guide else self.pointer()
+        if ptr is None and not guide:
+            try:
+                grounder_spec = (getattr(load_settings(), "grounder", "") or "").strip()
+            except Exception:
+                grounder_spec = ""
+            if (
+                grounder_spec
+                and grounder_spec.lower().startswith("ollama:")
+                and grounder_spec != str(active_spec or "").strip()
+            ):
+                try:
+                    ptr = OllamaPointer(grounder_spec, cfg)
+                except Exception:
+                    ptr = None
         b = SmartSessionBrain(
             provider=model or get_provider(provider or cfg.provider, cfg),
             decider=decision,
@@ -55,7 +70,7 @@ class SmartSession(Session):
             tasks=self.tasks,
             gate=WireGate(self, decision),
             printer=lambda msg: log(f"[{self.clock.now():7.3f}] {msg}"),
-            pointer=None if guide else self.pointer(),
+            pointer=ptr,
             elements=self.elements if self.target_app and not self.local else None,
             app_notes=AppNotes.in_data_dir(cfg.data_dir) if self.app_notes and getattr(cfg, "data_dir", "") else None,
             telemetry=self.telemetry,
@@ -300,8 +315,9 @@ def main(argv: list[str] | None = None) -> int:
     cfg.provider = args.provider or saved_provider or cfg.provider or "gemini:gemini-4-hydrogen"
     cfg.max_turns = max(16, int(cfg.max_turns))
     cfg.max_tokens = max(2048, int(cfg.max_tokens))
-    cfg.max_edge = min(1024, int(cfg.max_edge or 1024))
-    cfg.jpeg_quality = min(68, int(cfg.jpeg_quality or 68))
+    is_local_ollama = str(cfg.provider or "").strip().lower().startswith("ollama:")
+    cfg.max_edge = min(896 if is_local_ollama else 1024, int(cfg.max_edge or 1024))
+    cfg.jpeg_quality = min(65 if is_local_ollama else 68, int(cfg.jpeg_quality or 68))
     cfg.app_response_timeout_s = min(0.5, float(cfg.app_response_timeout_s or 0.5))
     cfg.runs_dir = str(args.runs_dir or RUNS_DIR)
     cfg.log_sessions = True

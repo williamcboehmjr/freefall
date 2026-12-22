@@ -80,6 +80,8 @@ class OpenAICompatibleProvider:
         if self.think_off:
             p.update(OLLAMA_THINK_OFF)
             p["temperature"] = 0.0
+            p["max_tokens"] = min(int(max_tokens), 160)
+            p["keep_alive"] = "15m"
         elif self.reasoning_effort:
             p["reasoning_effort"] = self.reasoning_effort
         return p

@@ -219,6 +219,60 @@ class RepairingLineParser(LineParser):
 _loop_mod.LineParser = RepairingLineParser
 
 
+class OllamaPointer:
+    """Fast local/remote vision clicker lane backed by ProviderGrounder for 2-model Planner -> Clicker split."""
+
+    def __init__(self, spec: str, config: Any) -> None:
+        from freefall.live.resolve import ProviderGrounder
+
+        self.name = spec
+        self._grounder = ProviderGrounder(spec, config)
+
+    async def point(
+        self,
+        instruction: str,
+        *,
+        frames: Any,
+        dispatch: Any,
+        should_stop: Any = lambda: False,
+        stop_after_press: bool = False,
+    ) -> Any:
+        from freefall.point.dexter import PointResult
+
+        if should_stop():
+            return PointResult("stopped")
+        frame = frames.newest()
+        if frame is None:
+            return PointResult("error", detail="no frame available")
+        t0 = time.perf_counter()
+        try:
+            pt = await self._grounder.locate(instruction, frame)
+        except Exception as exc:
+            return PointResult("error", detail=str(exc)[:160])
+        ms = (time.perf_counter() - t0) * 1000.0
+        if pt is None:
+            return PointResult("impossible", detail=f"target not visible: {instruction[:60]}", steps=1, step_ms=[ms])
+        x, y = int(pt[0]), int(pt[1])
+        low = instruction.lower()
+        if "double" in low:
+            line = f"double {x} {y}"
+        elif "right" in low and "click" in low:
+            line = f"click {x} {y} right"
+        else:
+            line = f"click {x} {y} left"
+        if should_stop():
+            return PointResult("stopped", steps=1, step_ms=[ms])
+        ok = await dispatch(line)
+        return PointResult(
+            status="pressed" if (ok and stop_after_press) else ("done" if ok else "error"),
+            steps=1,
+            step_ms=[ms],
+            inference_ms=[ms],
+            lines=[line],
+            first_press_ms=ms,
+        )
+
+
 class SmartExecutor(Executor):
     """Executor supporting native Windows `open "<target>"` and multi-monitor follow."""
 
@@ -644,12 +698,10 @@ class SmartBrainMixin:
         if str(getattr(self.provider, "vendor", "")).lower() == "ollama":
             mod = "cmd" if sys.platform == "darwin" else "ctrl"
             self.hints.append(
-                "COORDINATES: Always output click/move/double/drag coordinates in normalized 0..1000 space where (0, 0) is top-left and (1000, 1000) is bottom-right of the screenshot. "
-                "Freefall automatically scales 0..1000 to the exact active display resolution (RDP, Chrome Remote Desktop, macOS Retina, or multi-monitor).\n"
-                f'BROWSER & URLS: To open any website, write `open "https://example.com"` directly — never click the address bar. '
-                f'If typing a URL in an existing browser, use `press {mod}+l`, `type "..."`, `press return`, `wait 2000` (never click after {mod}+t or {mod}+l).\n'
-                f'LOCAL MODEL RULE: Output ONE action per turn (e.g. one click, or one type) so Freefall captures a fresh screenshot after each action. '
-                f'Once the requested app, website, or clicked article is visibly open on screen — even if clicking a link opened a different domain or news site — IMMEDIATELY output `done "<what you see>"` on the next turn; NEVER re-open the previous page or repeat open/{mod}+t/type.'
+                'LOCAL FAST MODE: Output ONLY ONE command line per turn (no thoughts/prose). '
+                'Use 0..1000 coordinates (0 0 top-left, 1000 1000 bottom-right). '
+                f'Use `open "https://..."` for URLs (never click address bar). '
+                'If the requested app, site, or clicked article is already visibly open (even on another domain), output `done "<title>"` immediately.'
             )
 
         # Dynamic initial budget via Gemini Decisions API (skip when running local Ollama)

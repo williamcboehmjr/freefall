@@ -29,9 +29,10 @@ from freefall.safety.killswitch import KillSwitch
 from freefall.tasks import TaskStore
 from freefall.telemetry import Telemetry
 
+from freefall.decide.local import LocalDecider
 from .decisions import GeminiDecider
-from .settings import RUNS_DIR, get_gemini_api_key
-from .smart_brain import SmartBrain, SmartExecutor
+from .settings import RUNS_DIR, get_gemini_api_key, load_settings
+from .smart_brain import OllamaPointer, SmartBrain, SmartExecutor
 
 DEFAULT_PROVIDER = "gemini:gemini-4-hydrogen"
 
@@ -132,9 +133,17 @@ async def _run_cli(args: argparse.Namespace) -> int:
         fast_path=cfg.risk_fast_path,
     )
     tasks = TaskStore(":memory:", session=tele.session_id)
+    ptr = None
+    try:
+        g_spec = (getattr(load_settings(), "grounder", "") or "").strip()
+        p_spec = f"{getattr(provider, 'vendor', '')}:{getattr(provider, 'model', '')}".strip(":")
+        if g_spec and g_spec.lower().startswith("ollama:") and g_spec != p_spec:
+            ptr = OllamaPointer(g_spec, cfg)
+    except Exception:
+        ptr = None
     brain = SmartBrain(
         provider=provider,
-        decider=decider,
+        decider=LocalDecider() if str(getattr(provider, "vendor", "")).lower() == "ollama" else decider,
         ring=ring,
         executor=executor,
         gate=gate,
@@ -143,6 +152,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
         tasks=tasks,
         killswitch=killswitch,
         printer=out,
+        pointer=ptr,
         cursor=cursor_position,
         ax_chain=None,
         config=BrainConfig(
