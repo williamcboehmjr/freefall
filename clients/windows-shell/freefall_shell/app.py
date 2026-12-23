@@ -17,6 +17,7 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
 from .brain_client import BrainClientBridge
+from .demo_learner import DemoRecorder, is_demo_request, is_demo_stop, summarize_and_save_demo
 from .hotkeys import HotkeyManager
 from .live_engine import LiveSessionEngine
 from .local_chat import LocalGemmaChat
@@ -100,6 +101,8 @@ class ControlBridge(QObject):
 
 class FreefallShell(QObject):
     _memory_compacted = Signal(dict)
+    _demo_learned = Signal(dict)
+    _demo_event_seen = Signal(dict)
 
     def __init__(self, app: QApplication, control_port: int | None = None, minimized: bool = False) -> None:
         super().__init__()
@@ -138,6 +141,7 @@ class FreefallShell(QObject):
         self._killed = False
         self._pending_confirm_id: str | None = None
         self._settings_dlg: SettingsDialog | None = None
+        self._demo_recorder: DemoRecorder | None = None
         self._status_snapshot = {
             "state": "idle",
             "live_on": False,
@@ -293,6 +297,8 @@ class FreefallShell(QObject):
         self.tray.act_stop.triggered.connect(self._on_kill_switch)
         self.tray.act_quit.triggered.connect(self.quit)
         self._memory_compacted.connect(self._on_memory_compacted)
+        self._demo_learned.connect(self._on_demo_learned)
+        self._demo_event_seen.connect(self._on_demo_event)
 
         # Always-on Freefall Live engine
         self.live.live_state_changed.connect(self._on_live_state)
@@ -653,9 +659,62 @@ class FreefallShell(QObject):
             }
         )
 
+    def _start_demo_recording(self, goal: str) -> None:
+        if self._demo_recorder is not None and self._demo_recorder.is_recording:
+            return
+        self.runner.stop()
+        self._demo_recorder = DemoRecorder(
+            goal,
+            on_event=lambda ev: self._demo_event_seen.emit(ev),
+        )
+        self._demo_recorder.start()
+        self._set_state("acting")
+        msg = "Show me — I'm watching. Click the dot or press Esc when done."
+        self.panel.append_log("task", f"👁 {msg}")
+        self._show_screen_callout(msg, kind="speech", sticky=False)
+        if self.settings.voice_enabled:
+            self.local_tts.speak("Show me — I'm watching.")
+
+    def _on_demo_event(self, ev: dict) -> None:
+        el = ev.get("element") or f"({ev.get('x')},{ev.get('y')})"
+        self.panel.append_log("cmd", f"👁 #{ev.get('step')}: {ev.get('action')} {el}")
+
+    def _finish_demo_recording(self) -> None:
+        rec = self._demo_recorder
+        self._demo_recorder = None
+        if rec is None:
+            return
+        events = rec.stop()
+        goal = rec.goal
+        self._set_state("thinking")
+        self.panel.append_log("plan", f"Saving learned workflow from {len(events)} click(s)…")
+        provider = self.settings.provider
+        ollama_url = getattr(self.settings, "ollama_base_url", None)
+
+        def _worker() -> None:
+            res = summarize_and_save_demo(goal, events, provider=provider, ollama_base_url=ollama_url)
+            self._demo_learned.emit(res)
+
+        threading.Thread(target=_worker, name="FreefallDemoLearn", daemon=True).start()
+
+    def _on_demo_learned(self, res: dict) -> None:
+        self._set_state("idle")
+        msg = str(res.get("summary") or "Demo saved.")
+        self.panel.append_log("done" if res.get("ok") else "warn", msg)
+        self._show_screen_callout(msg, kind="answer" if res.get("ok") else "speech", sticky=False)
+        if res.get("ok") and self.settings.voice_enabled:
+            self.local_tts.speak("Got it, saved to my memory.")
+
     def _on_typed_task(self, text: str) -> None:
         clean = text.strip()
         if not clean:
+            return
+        if self._demo_recorder is not None and self._demo_recorder.is_recording:
+            if is_demo_stop(clean):
+                self._finish_demo_recording()
+                return
+        if is_demo_request(clean):
+            self._start_demo_recording(clean)
             return
         self.panel.set_transcript(clean)
         if not self.panel.isVisible():
@@ -771,6 +830,9 @@ class FreefallShell(QObject):
             pass
 
     def _on_kill_switch(self) -> None:
+        if self._demo_recorder is not None and self._demo_recorder.is_recording:
+            self._finish_demo_recording()
+            return
         self._killed = True
         self._task_queue.clear()
         self.local_stt.stop()

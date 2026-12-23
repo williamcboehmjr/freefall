@@ -2053,6 +2053,11 @@ class NocaOrchestrator:
                             tb = tab_ev.evidence or {}
                             if tb.get("url"):
                                 ctx_parts.append(f"active tab='{str(tb.get('title') or '')[:60]}' ({str(tb.get('url'))[:120]})")
+                        from .memory import build_agent_context
+
+                        mem_ctx = await asyncio.to_thread(build_agent_context, task, 900)
+                        if mem_ctx:
+                            ctx_parts.append(f"\nLearned memory:\n{mem_ctx}")
                     except Exception:
                         pass
                     plan_steps = await asyncio.to_thread(
