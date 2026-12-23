@@ -101,7 +101,7 @@ class AppSettings:
     show_transcript: bool = True
     show_live_log: bool = True
     show_preview: bool = True
-    panel_collapsed: bool = False
+    panel_collapsed: bool = True
     use_uia: bool = True
     instant_commands: bool = True
     hybrid_mode: bool = True

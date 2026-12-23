@@ -191,7 +191,6 @@ class FreefallShell(QObject):
                 "macOS Accessibility permission missing: remove & re-add Freefall.app in System Settings > Privacy & Security > Accessibility so clicks & keys work.",
             )
         if not minimized:
-            self.pill.fade_show()
             self.panel.fade_show()
 
         self._bridge = (
@@ -222,13 +221,10 @@ class FreefallShell(QObject):
         if primary is None:
             return
         geo = primary.availableGeometry()
-        pill_x = geo.x() + geo.width() - self.pill.width() - 16
-        pill_y = geo.y() + 12
-        self.pill.move(pill_x, pill_y)
-
         panel_x = geo.x() + geo.width() - self.panel.width() - 16
-        panel_y = pill_y + self.pill.height() + 8
+        panel_y = geo.y() + 12
         self.panel.move(panel_x, panel_y)
+        self.pill.move(panel_x, panel_y)
 
     def _apply_settings(self) -> None:
         s = self.settings
@@ -274,6 +270,7 @@ class FreefallShell(QObject):
 
         self.panel.task_submitted.connect(self._on_typed_task)
         self.panel.mic_toggled.connect(self._toggle_live)
+        self.panel.pen_toggled.connect(self._on_pen_toggled)
         self.panel.pause_clicked.connect(self.runner.pause)
         self.panel.resume_clicked.connect(self.runner.resume)
         self.panel.stop_clicked.connect(self._on_kill_switch)
@@ -364,11 +361,14 @@ class FreefallShell(QObject):
         self.pill.set_state(state)
         self.panel.set_state(state)
         self.tray.set_state(state)
+        if state in ("thinking", "acting") and self.callout.isVisible():
+            self.callout.dismiss_callout()
 
     def _on_live_state(self, on: bool, error: str) -> None:
         self._status_snapshot["live_on"] = on
         self._status_snapshot["listening"] = on
         self.pill.set_live(on)
+        self.panel.set_live(on)
         self.hotkeys.set_listening_state(on, self.settings.push_to_talk)
         if error:
             self.panel.append_log("warn", error)
@@ -430,6 +430,7 @@ class FreefallShell(QObject):
 
     def _on_user_draw_changed(self, enabled: bool) -> None:
         self.pill.set_pen(enabled)
+        self.panel.set_pen(enabled)
         self.panel.append_log("meta", "Pen mode ON (sketch on screen; right-click to exit)" if enabled else "Pen mode OFF")
 
     def _on_watch_triggered(self, reason: str) -> None:
@@ -569,7 +570,7 @@ class FreefallShell(QObject):
                 sticky=sticky,
             )
             return
-        self.caption.show_message(text, anchor_x=self.pill.x(), anchor_y=self.pill.y() + self.pill.height() + 4)
+        self.caption.show_message(text, anchor_x=self.panel.x(), anchor_y=self.panel.y() + self.panel.height() + 4)
 
     def _on_hotkey_pressed(self) -> None:
         use_local = getattr(self.settings, "voice_backend", "local-whisper") == "local-whisper"
@@ -631,10 +632,9 @@ class FreefallShell(QObject):
         elif pos == "show":
             self.panel.fade_show()
         elif pos in ("top-left", "top-right", "bottom-left", "bottom-right"):
-            self.pill.move_to_corner(pos)
-            self.panel.move_to_corner(pos, pill_height=self.pill.height() + 8)
-            if not self.pill.isVisible():
-                self.pill.fade_show()
+            self.panel.move_to_corner(pos, pill_height=0)
+            if not self.panel.isVisible():
+                self.panel.fade_show()
         if "collapse_log" in spec:
             self.panel.sec_log.set_expanded(not bool(spec["collapse_log"]), animate=True)
         if "collapse_preview" in spec:
@@ -793,19 +793,17 @@ class FreefallShell(QObject):
             self._toggle_visibility()
 
     def _toggle_visibility(self) -> None:
-        if self.pill.isVisible() or self.panel.isVisible():
+        if self.panel.isVisible():
             self._hide_all_to_tray()
         else:
             self._show_all()
 
     def _show_all(self) -> None:
-        if not self.pill.isVisible():
-            self.pill.fade_show()
         if not self.panel.isVisible():
             self.panel.fade_show()
 
     def _hide_all_to_tray(self) -> None:
-        self.pill.fade_hide()
+        self.pill.hide()
         self.panel.fade_hide()
 
     def _hide_panel(self) -> None:

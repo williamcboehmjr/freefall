@@ -24,6 +24,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QAction,
     QColor,
+    QGuiApplication,
     QIcon,
     QPainter,
     QPen,
@@ -731,10 +732,11 @@ class StatusPill(QWidget):
 
 
 class FreefallPanel(QWidget):
-    """Modular, smoothly animated dark-glass workspace panel for Freefall."""
+    """Single floating dark-glass bar with expandable/collapsible sections and an executing dot state."""
 
     task_submitted = Signal(str)
     mic_toggled = Signal()
+    pen_toggled = Signal(bool)
     pause_clicked = Signal()
     resume_clicked = Signal()
     stop_clicked = Signal()
@@ -760,113 +762,55 @@ class FreefallPanel(QWidget):
         self._accent = "#6366F1"
         self.setStyleSheet(build_qss(self._accent))
         self._drag_pos: QPoint | None = None
-        self._collapsed = False
-        self._panel_width = 404
+        self._collapsed = True
+        self._panel_width = 660
+        self._bar_height = 56
+        self._dot_mode = False
+        self._dot_peek = False
+        self._dot_pulse_hi = False
+        self._pre_dot_collapsed = True
+        self._bar_right_x: int | None = None
+        self._bar_top_y: int | None = None
+        self._live_on = False
+        self._pen_on = False
+        self._state = "idle"
 
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(6, 6, 6, 6)
+        self._outer_lay = QVBoxLayout(self)
+        self._outer_lay.setContentsMargins(6, 6, 6, 6)
 
         self._card = QFrame()
         self._card.setObjectName("glassCard")
         self._card.setStyleSheet(
             "#glassCard { background-color: rgba(12, 14, 21, 240); "
-            "border: 1px solid rgba(255, 255, 255, 0.11); border-radius: 16px; }"
+            "border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 16px; }"
         )
 
-        vbox = QVBoxLayout(self._card)
-        vbox.setContentsMargins(14, 12, 14, 14)
-        vbox.setSpacing(10)
+        self._vbox = QVBoxLayout(self._card)
+        self._vbox.setContentsMargins(10, 8, 10, 8)
+        self._vbox.setSpacing(8)
 
-        # Header
-        hdr = QHBoxLayout()
-        hdr.setSpacing(7)
-        title = QLabel("Freefall")
-        title.setStyleSheet("font-size: 14px; font-weight: 700; color: #F4F5F8; border: none;")
+        # Executing dot (shown ONLY while thinking/acting so the full screen stays unobstructed)
+        self._dot_btn = QPushButton("")
+        self._dot_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._dot_btn.setFixedSize(24, 24)
+        self._dot_btn.setToolTip("Freefall is running — click to peek (Esc×2 to stop)")
+        self._dot_btn.clicked.connect(self._on_dot_click)
+        self._dot_btn.hide()
+        self._vbox.addWidget(self._dot_btn, 0, Qt.AlignmentFlag.AlignCenter)
 
-        self._state_badge = QLabel("IDLE")
-        self._state_badge.setStyleSheet(
-            "background: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.08); "
-            "border-radius: 9px; padding: 2px 8px; font-size: 10px; font-weight: 700; color: #9BA3B8;"
-        )
+        # Single top bar (always visible when idle/listening/paused)
+        self._bar_widget = QWidget()
+        bar = QHBoxLayout(self._bar_widget)
+        bar.setContentsMargins(0, 0, 0, 0)
+        bar.setSpacing(6)
 
-        self._tok_badge = QLabel("")
-        self._tok_badge.setStyleSheet(
-            "background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.08); "
-            "border-radius: 8px; padding: 2px 6px; font-size: 9px; font-weight: 600; color: #8A93AA;"
-        )
-        self._tok_badge.hide()
+        self._status_dot = QLabel("")
+        self._status_dot.setFixedSize(10, 10)
+        self._status_dot.setStyleSheet("background: #6B7280; border-radius: 5px; border: none;")
 
-        self._model_idx = 0
-        self._active_provider = self._MODELS[0][1]
-        self._ollama_base_url = ""
-        self._model_btn = QPushButton("Hydrogen ▾")
-        self._model_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._model_btn.setFixedHeight(24)
-        self._model_btn.setMaximumWidth(180)
-        self._model_btn.setToolTip("Switch planner / vision model (Gemini or installed Ollama models)")
-        self._model_btn.clicked.connect(self._show_model_menu)
-
-        self._stop_btn = QPushButton("Esc×2")
-        self._stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._stop_btn.setFixedHeight(24)
-        self._stop_btn.setToolTip("Stop everything (Esc twice)")
-        self._stop_btn.setStyleSheet(
-            "QPushButton { background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.10); "
-            "border-radius: 8px; padding: 0 8px; font-size: 10px; color: #D2D6E2; }"
-            "QPushButton:hover { background: rgba(239, 68, 68, 0.24); border-color: rgba(239, 68, 68, 0.55); }"
-        )
-        self._stop_btn.clicked.connect(self.stop_clicked.emit)
-
-        icon_btn_qss = (
-            "QPushButton { background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.10); "
-            "border-radius: 8px; font-size: 12px; color: #C8CEDD; }"
-            "QPushButton:hover { background: rgba(255, 255, 255, 0.13); color: #FFFFFF; }"
-        )
-
-        self._gear_btn = QPushButton("⚙")
-        self._gear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._gear_btn.setFixedSize(26, 24)
-        self._gear_btn.setToolTip("Settings")
-        self._gear_btn.setStyleSheet(icon_btn_qss)
-        self._gear_btn.clicked.connect(self.settings_clicked.emit)
-
-        self._collapse_btn = QPushButton("–")
-        self._collapse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._collapse_btn.setFixedSize(26, 24)
-        self._collapse_btn.setToolTip("Collapse / Expand panel")
-        self._collapse_btn.setStyleSheet(icon_btn_qss)
-        self._collapse_btn.clicked.connect(self.toggle_collapse)
-
-        self._close_btn = QPushButton("×")
-        self._close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._close_btn.setFixedSize(24, 24)
-        self._close_btn.setToolTip("Hide panel (tray keeps running)")
-        self._close_btn.setStyleSheet(icon_btn_qss)
-        self._close_btn.clicked.connect(self.hide_to_tray_clicked.emit)
-
-        hdr.addWidget(title)
-        hdr.addWidget(self._state_badge)
-        hdr.addWidget(self._tok_badge)
-        hdr.addStretch(1)
-        hdr.addWidget(self._model_btn)
-        hdr.addWidget(self._stop_btn)
-        hdr.addWidget(self._gear_btn)
-        hdr.addWidget(self._collapse_btn)
-        hdr.addWidget(self._close_btn)
-        vbox.addLayout(hdr)
-
-        # Collapsible body
-        self._body = QWidget()
-        body_lay = QVBoxLayout(self._body)
-        body_lay.setContentsMargins(0, 0, 0, 0)
-        body_lay.setSpacing(10)
-
-        # Prompt bar with minimalist vector Play / Pause / Stop controls
-        self._state = "idle"
-        prompt_row = QHBoxLayout()
-        prompt_row.setSpacing(4)
         self._input = QLineEdit()
-        self._input.setPlaceholderText("Speak with Ctrl+Alt+Space or type a task…")
+        self._input.setPlaceholderText("Ask or type a task…")
+        self._input.setFixedHeight(28)
         self._input.returnPressed.connect(self._submit_input)
 
         self._play_btn = QPushButton("")
@@ -876,26 +820,109 @@ class FreefallPanel(QWidget):
         self._play_btn.setIconSize(QSize(13, 13))
         self._play_btn.clicked.connect(self._on_play_click)
 
+        self._live_btn = QPushButton("Live")
+        self._live_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._live_btn.setFixedHeight(26)
+        self._live_btn.setToolTip("Toggle live voice listening")
+        self._live_btn.clicked.connect(self.mic_toggled.emit)
+
+        self._pen_btn = QPushButton("Pen")
+        self._pen_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._pen_btn.setCheckable(True)
+        self._pen_btn.setFixedHeight(26)
+        self._pen_btn.setToolTip("Toggle on-screen pen drawing")
+        self._pen_btn.clicked.connect(lambda checked=False: self.pen_toggled.emit(bool(checked)))
+
+        self._model_idx = 0
+        self._active_provider = self._MODELS[0][1]
+        self._ollama_base_url = ""
+        self._model_btn = QPushButton("qwen3.5:9b ▾")
+        self._model_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._model_btn.setFixedHeight(26)
+        self._model_btn.setMaximumWidth(145)
+        self._model_btn.setToolTip("Switch planner / vision model (Ollama or Gemini)")
+        self._model_btn.clicked.connect(self._show_model_menu)
+
+        icon_btn_qss = (
+            "QPushButton { background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.10); "
+            "border-radius: 8px; font-size: 12px; color: #C8CEDD; }"
+            "QPushButton:hover { background: rgba(255, 255, 255, 0.13); color: #FFFFFF; }"
+        )
+
+        self._collapse_btn = QPushButton("▾")
+        self._collapse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._collapse_btn.setFixedSize(26, 26)
+        self._collapse_btn.setToolTip("Expand / collapse transcript, log, and preview")
+        self._collapse_btn.setStyleSheet(icon_btn_qss)
+        self._collapse_btn.clicked.connect(self.toggle_collapse)
+
+        self._gear_btn = QPushButton("⚙")
+        self._gear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._gear_btn.setFixedSize(26, 26)
+        self._gear_btn.setToolTip("Settings")
+        self._gear_btn.setStyleSheet(icon_btn_qss)
+        self._gear_btn.clicked.connect(self.settings_clicked.emit)
+
+        self._close_btn = QPushButton("×")
+        self._close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._close_btn.setFixedSize(24, 26)
+        self._close_btn.setToolTip("Hide bar (tray keeps running)")
+        self._close_btn.setStyleSheet(icon_btn_qss)
+        self._close_btn.clicked.connect(self.hide_to_tray_clicked.emit)
+
+        bar.addWidget(self._status_dot)
+        bar.addWidget(self._input, 1)
+        bar.addWidget(self._play_btn)
+        bar.addWidget(self._live_btn)
+        bar.addWidget(self._pen_btn)
+        bar.addWidget(self._model_btn)
+        bar.addWidget(self._collapse_btn)
+        bar.addWidget(self._gear_btn)
+        bar.addWidget(self._close_btn)
+        self._vbox.addWidget(self._bar_widget)
+
+        # Collapsible body (expanded below the bar on demand)
+        self._body = QWidget()
+        body_lay = QVBoxLayout(self._body)
+        body_lay.setContentsMargins(0, 2, 0, 2)
+        body_lay.setSpacing(8)
+
+        # Compact status + transport strip inside drawer
+        meta_row = QHBoxLayout()
+        meta_row.setSpacing(6)
+        self._state_badge = QLabel("IDLE")
+        self._state_badge.setStyleSheet(
+            "background: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.08); "
+            "border-radius: 9px; padding: 2px 8px; font-size: 10px; font-weight: 700; color: #9BA3B8;"
+        )
+        self._tok_badge = QLabel("")
+        self._tok_badge.setStyleSheet(
+            "background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.08); "
+            "border-radius: 8px; padding: 2px 6px; font-size: 9px; font-weight: 600; color: #8A93AA;"
+        )
+        self._tok_badge.hide()
+
         self._pause_btn = QPushButton("")
         self._pause_btn.setToolTip("Pause running task")
         self._pause_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._pause_btn.setFixedSize(28, 28)
-        self._pause_btn.setIconSize(QSize(13, 13))
+        self._pause_btn.setFixedSize(26, 26)
+        self._pause_btn.setIconSize(QSize(12, 12))
         self._pause_btn.setEnabled(False)
         self._pause_btn.clicked.connect(self.pause_clicked.emit)
 
         self._stop_btn = QPushButton("")
-        self._stop_btn.setToolTip("Stop everything (Esc)")
+        self._stop_btn.setToolTip("Stop everything (Esc×2)")
         self._stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._stop_btn.setFixedSize(28, 28)
-        self._stop_btn.setIconSize(QSize(13, 13))
+        self._stop_btn.setFixedSize(26, 26)
+        self._stop_btn.setIconSize(QSize(12, 12))
         self._stop_btn.clicked.connect(self.stop_clicked.emit)
 
-        prompt_row.addWidget(self._input, 1)
-        prompt_row.addWidget(self._play_btn)
-        prompt_row.addWidget(self._pause_btn)
-        prompt_row.addWidget(self._stop_btn)
-        body_lay.addLayout(prompt_row)
+        meta_row.addWidget(self._state_badge)
+        meta_row.addWidget(self._tok_badge)
+        meta_row.addStretch(1)
+        meta_row.addWidget(self._pause_btn)
+        meta_row.addWidget(self._stop_btn)
+        body_lay.addLayout(meta_row)
         self._style_transport("idle")
 
         # Section 1: Transcript & Plan
@@ -953,15 +980,20 @@ class FreefallPanel(QWidget):
         self.sec_preview = CollapsibleSection("Screen Preview", self._thumb, expanded=True)
         body_lay.addWidget(self.sec_preview)
 
-        vbox.addWidget(self._body)
-        outer.addWidget(self._card)
+        self._body.setVisible(not self._collapsed)
+        self._vbox.addWidget(self._body)
+        self._outer_lay.addWidget(self._card)
 
         for sec in (self.sec_transcript, self.sec_log, self.sec_preview):
             sec.height_changing.connect(self._refit_height)
             sec.toggled.connect(lambda _exp: self._emit_sections())
 
+        self._dot_pulse_timer = QTimer(self)
+        self._dot_pulse_timer.setInterval(650)
+        self._dot_pulse_timer.timeout.connect(self._tick_dot_pulse)
+
         self._geom_anim = QPropertyAnimation(self, b"geometry", self)
-        self._geom_anim.setDuration(190)
+        self._geom_anim.setDuration(170)
         self._geom_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
 
         self._fade = QPropertyAnimation(self, b"windowOpacity", self)
@@ -970,6 +1002,8 @@ class FreefallPanel(QWidget):
         self._fade_hide_connected = False
 
         self.set_accent(self._accent)
+        self.set_live(False)
+        self.set_pen(False)
         self._refit_height()
 
     def set_accent(self, accent_hex: str) -> None:
@@ -993,8 +1027,9 @@ class FreefallPanel(QWidget):
         self.sec_preview.set_expanded(settings.show_preview, animate=False)
         if settings.panel_collapsed != self._collapsed:
             self._collapsed = settings.panel_collapsed
-            self._body.setVisible(not self._collapsed)
-            self._collapse_btn.setText("+" if self._collapsed else "–")
+            if not self._dot_mode:
+                self._body.setVisible(not self._collapsed)
+                self._collapse_btn.setText("▾" if self._collapsed else "▴")
         self._refit_height()
 
     def _emit_sections(self) -> None:
@@ -1008,16 +1043,122 @@ class FreefallPanel(QWidget):
         )
 
     def _refit_height(self) -> None:
+        if self._dot_mode:
+            return
+        self.setMinimumSize(0, 0)
+        self.setMaximumSize(16777215, 16777215)
         self.setFixedWidth(self._panel_width)
         if self._collapsed:
-            self.setMinimumHeight(62)
-            self.setMaximumHeight(62)
-            self.resize(self._panel_width, 62)
+            self.setFixedHeight(self._bar_height)
+            self.resize(self._panel_width, self._bar_height)
         else:
-            self.setMinimumHeight(0)
-            self.setMaximumHeight(16777215)
-            target_h = max(130, self.sizeHint().height())
+            target_h = max(160, self.sizeHint().height())
+            self.setFixedHeight(target_h)
             self.resize(self._panel_width, target_h)
+
+    def _style_dot_btn(self) -> None:
+        ac, _ = _accent_pair(self._accent)
+        if self._dot_pulse_hi:
+            self._dot_btn.setStyleSheet(
+                f"QPushButton {{ background: {ac}; border: 2px solid #FFFFFF; border-radius: 12px; }}"
+            )
+        else:
+            self._dot_btn.setStyleSheet(
+                f"QPushButton {{ background: {_rgba(ac, 0.72)}; border: 2px solid {_rgba(ac, 0.35)}; border-radius: 12px; }}"
+            )
+
+    def _tick_dot_pulse(self) -> None:
+        self._dot_pulse_hi = not self._dot_pulse_hi
+        self._style_dot_btn()
+
+    def _on_dot_click(self) -> None:
+        self._dot_peek = True
+        self._exit_dot_mode(restore_collapsed=self._pre_dot_collapsed)
+
+    def _enter_dot_mode(self) -> None:
+        if self._dot_mode:
+            return
+        self._geom_anim.stop()
+        self._bar_right_x = self.x() + self.width()
+        self._bar_top_y = self.y()
+        self._pre_dot_collapsed = self._collapsed
+        self._dot_mode = True
+        self._bar_widget.hide()
+        self._body.hide()
+        self._dot_btn.show()
+        self._outer_lay.setContentsMargins(2, 2, 2, 2)
+        self._vbox.setContentsMargins(4, 4, 4, 4)
+        self._card.setStyleSheet(
+            "#glassCard { background-color: rgba(12, 14, 21, 232); "
+            "border: 1px solid rgba(255, 255, 255, 0.16); border-radius: 16px; }"
+        )
+        self._style_dot_btn()
+        self.setMinimumSize(0, 0)
+        self.setMaximumSize(16777215, 16777215)
+        self.setFixedSize(36, 36)
+        self.move(max(8, int(self._bar_right_x) - 36), max(8, int(self._bar_top_y)))
+        self._dot_pulse_timer.start()
+
+    def _exit_dot_mode(self, restore_collapsed: bool | None = None) -> None:
+        if not self._dot_mode:
+            return
+        self._dot_pulse_timer.stop()
+        self._dot_mode = False
+        self._dot_btn.hide()
+        self._outer_lay.setContentsMargins(6, 6, 6, 6)
+        self._vbox.setContentsMargins(10, 8, 10, 8)
+        self._card.setStyleSheet(
+            "#glassCard { background-color: rgba(12, 14, 21, 240); "
+            "border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 16px; }"
+        )
+        self._bar_widget.show()
+        if restore_collapsed is not None:
+            self._collapsed = bool(restore_collapsed)
+        self._body.setVisible(not self._collapsed)
+        self._collapse_btn.setText("▾" if self._collapsed else "▴")
+        self._refit_height()
+        if self._bar_right_x is not None and self._bar_top_y is not None:
+            target_x = int(self._bar_right_x) - self.width()
+            target_y = int(self._bar_top_y)
+            primary = self.screen() or QGuiApplication.primaryScreen()
+            if primary is not None:
+                geo = primary.availableGeometry()
+                target_x = max(geo.x() + 8, min(target_x, geo.x() + geo.width() - self.width() - 8))
+                target_y = max(geo.y() + 8, min(target_y, geo.y() + geo.height() - self.height() - 8))
+            self.move(target_x, target_y)
+
+    def set_live(self, on: bool) -> None:
+        self._live_on = bool(on)
+        ac, _ = _accent_pair(self._accent)
+        if self._live_on:
+            self._live_btn.setStyleSheet(
+                f"QPushButton {{ background: {_rgba(ac, 0.28)}; border: 1px solid {_rgba(ac, 0.65)}; "
+                f"border-radius: 8px; padding: 0 9px; font-size: 11px; font-weight: 600; color: #FFFFFF; }}"
+                f"QPushButton:hover {{ background: {_rgba(ac, 0.40)}; }}"
+            )
+        else:
+            self._live_btn.setStyleSheet(
+                "QPushButton { background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.10); "
+                "border-radius: 8px; padding: 0 9px; font-size: 11px; font-weight: 500; color: #C8CEDD; }"
+                "QPushButton:hover { background: rgba(255, 255, 255, 0.12); color: #FFFFFF; }"
+            )
+
+    def set_pen(self, on: bool) -> None:
+        self._pen_on = bool(on)
+        self._pen_btn.setChecked(self._pen_on)
+        ac, _ = _accent_pair(self._accent)
+        if self._pen_on:
+            self._pen_btn.setStyleSheet(
+                f"QPushButton {{ background: {_rgba(ac, 0.28)}; border: 1px solid {_rgba(ac, 0.65)}; "
+                f"border-radius: 8px; padding: 0 9px; font-size: 11px; font-weight: 600; color: #FFFFFF; }}"
+                f"QPushButton:hover {{ background: {_rgba(ac, 0.40)}; }}"
+            )
+        else:
+            self._pen_btn.setStyleSheet(
+                "QPushButton { background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.10); "
+                "border-radius: 8px; padding: 0 9px; font-size: 11px; font-weight: 500; color: #C8CEDD; }"
+                "QPushButton:hover { background: rgba(255, 255, 255, 0.12); color: #FFFFFF; }"
+            )
 
     def fade_show(self) -> None:
         self._fade.stop()
@@ -1169,19 +1310,27 @@ class FreefallPanel(QWidget):
         self._state = state
         ac, _ = _accent_pair(self._accent)
         styles = {
-            "idle": ("rgba(255, 255, 255, 0.06)", "rgba(255, 255, 255, 0.10)", "#9BA3B8", "IDLE"),
-            "listening": (_rgba(ac, 0.24), _rgba(ac, 0.42), "#E0E7FF", "LIVE"),
-            "thinking": (_rgba(ac, 0.16), _rgba(ac, 0.34), "#C7D2FE", "THINKING"),
-            "acting": (_rgba(ac, 0.28), _rgba(ac, 0.50), "#FFFFFF", "ACTING"),
-            "paused": ("rgba(245, 158, 11, 0.22)", "rgba(245, 158, 11, 0.52)", "#FCD34D", "PAUSED"),
+            "idle": ("rgba(255, 255, 255, 0.06)", "rgba(255, 255, 255, 0.10)", "#9BA3B8", "IDLE", "#6B7280"),
+            "listening": (_rgba(ac, 0.24), _rgba(ac, 0.42), "#E0E7FF", "LIVE", "#22C55E"),
+            "thinking": (_rgba(ac, 0.16), _rgba(ac, 0.34), "#C7D2FE", "THINKING", ac),
+            "acting": (_rgba(ac, 0.28), _rgba(ac, 0.50), "#FFFFFF", "ACTING", ac),
+            "paused": ("rgba(245, 158, 11, 0.22)", "rgba(245, 158, 11, 0.52)", "#FCD34D", "PAUSED", "#F59E0B"),
         }
-        bg, brd, fg, label = styles.get(state, styles["idle"])
+        bg, brd, fg, label, dot_col = styles.get(state, styles["idle"])
+        self._status_dot.setStyleSheet(f"background: {dot_col}; border-radius: 5px; border: none;")
         self._state_badge.setText(label)
         self._state_badge.setStyleSheet(
             f"background: {bg}; border: 1px solid {brd}; "
             f"border-radius: 9px; padding: 2px 8px; font-size: 10px; font-weight: 700; color: {fg};"
         )
         self._style_transport(state)
+        if state in ("thinking", "acting"):
+            if not self._dot_mode and not self._dot_peek:
+                self._enter_dot_mode()
+        else:
+            self._dot_peek = False
+            if self._dot_mode:
+                self._exit_dot_mode(restore_collapsed=self._pre_dot_collapsed)
 
     def set_token_usage(self, usage: dict) -> None:
         total = int(usage.get("total") or 0)
@@ -1253,18 +1402,22 @@ class FreefallPanel(QWidget):
         self.set_collapsed(not self._collapsed)
 
     def set_collapsed(self, collapsed: bool) -> None:
+        if self._dot_mode:
+            self._pre_dot_collapsed = bool(collapsed)
+            return
         self._collapsed = bool(collapsed)
         self._body.setVisible(not self._collapsed)
-        self._collapse_btn.setText("+" if self._collapsed else "–")
+        self._collapse_btn.setText("▾" if self._collapsed else "▴")
         cur = self.geometry()
+        self.setMinimumSize(0, 0)
+        self.setMaximumSize(16777215, 16777215)
+        self.setFixedWidth(self._panel_width)
         if self._collapsed:
-            self.setMinimumHeight(62)
-            self.setMaximumHeight(62)
-            target_h = 62
+            target_h = self._bar_height
+            self.setFixedHeight(target_h)
         else:
-            self.setMinimumHeight(0)
-            self.setMaximumHeight(16777215)
-            target_h = max(130, self.sizeHint().height())
+            target_h = max(160, self.sizeHint().height())
+            self.setFixedHeight(target_h)
         self._geom_anim.stop()
         self._geom_anim.setStartValue(cur)
         self._geom_anim.setEndValue(QRect(cur.x(), cur.y(), self._panel_width, target_h))
@@ -1275,7 +1428,7 @@ class FreefallPanel(QWidget):
         super().showEvent(event)
         _apply_macos_floating(self)
 
-    def move_to_corner(self, corner: str, pill_height: int = 58) -> None:
+    def move_to_corner(self, corner: str, pill_height: int = 0) -> None:
         _move_widget_to_corner(self, corner, offset_y=pill_height)
 
     def mousePressEvent(self, event) -> None:
