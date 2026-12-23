@@ -813,12 +813,17 @@ class FreefallPanel(QWidget):
         self._live_ticker.setWordWrap(True)
         self._live_ticker.setMaximumWidth(400)
         self._live_ticker.setStyleSheet(
-            "QLabel { background-color: rgba(12, 14, 21, 178); "
-            "border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 10px; "
-            "padding: 4px 12px; font-size: 11px; color: rgba(244, 245, 248, 232); }"
+            "QLabel { background-color: rgba(12, 14, 21, 228); "
+            "border: 1px solid rgba(255, 255, 255, 0.22); border-radius: 10px; "
+            "padding: 4px 12px; font-size: 11px; color: #F4F5F8; }"
         )
         dot_lay.addWidget(self._dot_btn, 0, Qt.AlignmentFlag.AlignHCenter)
         dot_lay.addWidget(self._live_ticker, 0, Qt.AlignmentFlag.AlignHCenter)
+        self._live_ticker.hide()
+        self._ticker_hide_timer = QTimer(self)
+        self._ticker_hide_timer.setSingleShot(True)
+        self._ticker_hide_timer.setInterval(2200)
+        self._ticker_hide_timer.timeout.connect(self._hide_live_ticker)
         self._dot_wrap.hide()
         self._vbox.addWidget(self._dot_wrap, 0, Qt.AlignmentFlag.AlignHCenter)
 
@@ -1094,12 +1099,20 @@ class FreefallPanel(QWidget):
                 f"QPushButton {{ background: {_rgba(ac, 0.78)}; border: 2px solid {_rgba(ac, 0.38)}; border-radius: 13px; }}"
             )
 
+    def _hide_live_ticker(self) -> None:
+        self._live_ticker.hide()
+        if self._dot_mode:
+            self._fit_dot_hud()
+
     def _fit_dot_hud(self) -> None:
         if not self._dot_mode:
             return
         self._dot_wrap.adjustSize()
-        hud_w = max(220, min(430, self._live_ticker.sizeHint().width() + 28))
-        hud_h = max(62, self._dot_wrap.sizeHint().height() + 6)
+        if self._live_ticker.isVisible():
+            hud_w = max(220, min(430, self._live_ticker.sizeHint().width() + 28))
+            hud_h = max(62, self._dot_wrap.sizeHint().height() + 6)
+        else:
+            hud_w, hud_h = 38, 38
         self.setMinimumSize(0, 0)
         self.setMaximumSize(16777215, 16777215)
         self.setFixedSize(hud_w, hud_h)
@@ -1107,7 +1120,7 @@ class FreefallPanel(QWidget):
         if primary is not None:
             geo = primary.availableGeometry()
             cx = geo.x() + (geo.width() - hud_w) // 2
-            ty = geo.y() + 24
+            ty = geo.y() + 56
             self.move(cx, ty)
 
     def _tick_dot_pulse(self) -> None:
@@ -1142,7 +1155,9 @@ class FreefallPanel(QWidget):
             return
         self._geom_anim.stop()
         self._dot_pulse_timer.stop()
+        self._ticker_hide_timer.stop()
         self._dot_mode = False
+        self._live_ticker.hide()
         self._dot_wrap.hide()
         self._outer_lay.setContentsMargins(6, 6, 6, 6)
         self._vbox.setContentsMargins(10, 8, 10, 8)
@@ -1436,7 +1451,9 @@ class FreefallPanel(QWidget):
             short = clean if len(clean) <= 95 else clean[:92] + "…"
             self._live_ticker.setText(f"{prefix} {short}")
             if self._dot_mode:
+                self._live_ticker.show()
                 self._fit_dot_hud()
+                self._ticker_hide_timer.start()
 
     def set_screenshot(self, jpeg_bytes: bytes) -> None:
         pix = QPixmap()
@@ -1873,7 +1890,7 @@ class ScreenCalloutCard(QWidget):
             self._hide_timer.start(self._auto_hide_ms())
 
     def _auto_hide_ms(self) -> int:
-        return max(6500, min(18000, len(self._plain_text) * 70))
+        return max(2500, min(5500, len(self._plain_text) * 40))
 
     def finish_typing(self) -> None:
         self._type_timer.stop()
@@ -2110,7 +2127,7 @@ class CaptionToast(QWidget):
             self.move(x, y)
         self.show()
         self.raise_()
-        ms = 9000 if clean.endswith("?") else 6000
+        ms = 4000 if clean.endswith("?") else 2500
         self._hide_timer.start(ms)
 
     def showEvent(self, event) -> None:
