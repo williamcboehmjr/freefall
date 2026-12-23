@@ -730,19 +730,23 @@ class NocaToolRuntime:
                     payload = await asyncio.to_thread(
                         self._http_inspect_page, norm, filter_text, max_links, max_images
                     )
-                    # JS SPA fallback (X.com, Facebook, Reddit, etc.): when raw HTTP returns an empty shell,
-                    # pull the rendered DOM text from the live browser tab.
-                    excerpt_len = len(str(payload.get("text_excerpt") or "").strip())
-                    if (
-                        payload.get("ok")
-                        and excerpt_len < 80
-                        and int(payload.get("link_count") or 0) == 0
-                        and int(payload.get("image_count") or 0) == 0
-                    ):
+                    # JS SPA / anti-bot stub fallback (X.com, Facebook, Reddit, Google Search stub):
+                    # when raw HTTP returns an empty shell or bot-redirect stub, pull rendered text from the live tab.
+                    excerpt_txt = str(payload.get("text_excerpt") or "").strip()
+                    excerpt_low = excerpt_txt.lower()
+                    is_thin_or_stub = (
+                        ("having trouble accessing google search" in excerpt_low)
+                        or (
+                            len(excerpt_txt) < 160
+                            and int(payload.get("link_count") or 0) <= 3
+                            and int(payload.get("image_count") or 0) == 0
+                        )
+                    )
+                    if payload.get("ok") and is_thin_or_stub:
                         tab_ev = await asyncio.to_thread(self.browser.read_tab, 0, browser)
                         tab_data = tab_ev.evidence or {}
                         live_text = str(tab_data.get("text_excerpt") or "").strip()
-                        if tab_ev.ok and len(live_text) > excerpt_len:
+                        if tab_ev.ok and len(live_text) > len(excerpt_txt):
                             payload["title"] = str(tab_data.get("title") or payload.get("title") or "")[:160]
                             payload["url"] = str(tab_data.get("url") or payload.get("url") or norm)
                             payload["text_excerpt"] = live_text[:2500]
@@ -1442,6 +1446,7 @@ class NocaPlanner:
         *,
         model: str,
         base_url: str,
+        active_context: str = "",
         prior_ledger: str = "",
         replan_reason: str = "",
     ) -> list[NocaStep]:
@@ -1458,11 +1463,12 @@ class NocaPlanner:
             "- For dynamic JS sites where the user asks to visually click a section/article on screen (e.g. Google News tech article), use browser_use to open the URL first, then computer_use to click the target section/article.\n"
             "- When asked to open a desktop app AND do something inside it (e.g. Spotify, Notes, Finder), ALWAYS start with a terminal_use step calling terminal_open_app first, then a computer_use step to interact with it.\n"
             "- For a simple 'open <App>' request, plan ONLY one terminal_use step calling terminal_open_app.\n"
+            "- If the user asks to find a person/page/post on a site that is already open (e.g. Facebook, X, Reddit, YouTube), search DIRECTLY on that site (e.g. https://www.facebook.com/search/top?q=... or computer_use on the open tab) — do NOT blindly Google it.\n"
             "- NEVER mention tools from another profile in a step's description (e.g. do NOT tell a computer_use step to call browser_inspect_page or browser_open_url; a computer_use step can only observe screenshots, click, type, press, scroll, wait, and report what it sees).\n"
             "- Give steps sequential IDs 's1', 's2', ... with depends_on referencing prior IDs.\n"
             "- Keep descriptions concise and concrete."
         )
-        user = f"User task: {task}"
+        user = (f"Current screen/tab context: {active_context}\n" if active_context else "") + f"User task: {task}"
         if replan_reason:
             user += (
                 f"\n\nPrior attempt did not complete because: {replan_reason}\n"
@@ -2036,11 +2042,24 @@ class NocaOrchestrator:
                     final_summary = "Stopped: user took over mouse." if takeover_flag["hit"] else "Stopped by user."
                     break
                 try:
+                    ctx_parts: list[str] = []
+                    try:
+                        _wid, fg_t, _d = await asyncio.to_thread(foreground_display)
+                        if fg_t:
+                            ctx_parts.append(f"active window='{fg_t[:100]}'")
+                        if "chrome" in (fg_t or "").lower() or "safari" in (fg_t or "").lower():
+                            tab_ev = await asyncio.to_thread(runtime.browser.read_tab, 0, "Google Chrome")
+                            tb = tab_ev.evidence or {}
+                            if tb.get("url"):
+                                ctx_parts.append(f"active tab='{str(tb.get('title') or '')[:60]}' ({str(tb.get('url'))[:120]})")
+                    except Exception:
+                        pass
                     plan_steps = await asyncio.to_thread(
                         NocaPlanner.plan,
                         task,
                         model=self.model,
                         base_url=self.base_url,
+                        active_context="; ".join(ctx_parts),
                         prior_ledger=ledger.render_compact() if attempt > 0 else "",
                         replan_reason=replan_reason,
                     )
