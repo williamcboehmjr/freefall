@@ -492,12 +492,24 @@ class BrowserController:
 
         b_esc = _escape_applescript(target_browser)
         u_esc = _escape_applescript(norm)
-        # Only reuse an existing tab when the URL is NOT a query/search URL with distinct parameters
+        # Only reuse an existing tab when host AND non-trivial path match (and not a search query).
+        want_path = (urlsplit(norm).path or "").rstrip("/").lower()
         is_search_like = ("?q=" in norm.lower()) or ("&q=" in norm.lower()) or ("?search_query=" in norm.lower())
-        reuse_clause = (
-            "    set foundIdx to 0\n"
-            if is_search_like
-            else (
+        if is_search_like:
+            reuse_clause = "    set foundIdx to 0\n"
+        elif want_path:
+            reuse_clause = (
+                "    set foundIdx to 0\n"
+                "    repeat with ti from 1 to (count of tabs of targetWin)\n"
+                "      set tabU to URL of tab ti of targetWin\n"
+                f'      if (tabU contains "{_escape_applescript(want_host)}") and (tabU contains "{_escape_applescript(want_path)}") then\n'
+                "        set foundIdx to ti\n"
+                "        exit repeat\n"
+                "      end if\n"
+                "    end repeat\n"
+            )
+        else:
+            reuse_clause = (
                 "    set foundIdx to 0\n"
                 "    repeat with ti from 1 to (count of tabs of targetWin)\n"
                 f'      if (URL of tab ti of targetWin) contains "{_escape_applescript(want_host)}" then\n'
@@ -506,7 +518,6 @@ class BrowserController:
                 "      end if\n"
                 "    end repeat\n"
             )
-        )
         if target_browser == "Safari":
             script = (
                 f'tell application "{b_esc}"\n'
@@ -568,6 +579,8 @@ class BrowserController:
             if is_search_like:
                 q_part = norm.split("?", 1)[1].lower()
                 return bool(want_host and want_host in _extract_host(cand) and q_part in cl)
+            if want_path:
+                return bool(want_host and (want_host in _extract_host(cand) or want_host in cl) and want_path in cl)
             return bool(want_host and (want_host in _extract_host(cand) or want_host in cl))
 
         def _find_matching_tab_mac() -> tuple[str, str, bool]:
