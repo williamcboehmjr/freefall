@@ -1300,6 +1300,7 @@ def _ollama_chat(
     *,
     tools: list[dict[str, Any]] | None = None,
     fmt: Any = None,
+    think: bool = False,
     num_predict: int = 512,
     timeout: float = 45.0,
 ) -> dict[str, Any]:
@@ -1307,7 +1308,7 @@ def _ollama_chat(
         "model": model,
         "messages": messages,
         "stream": False,
-        "think": False,
+        "think": bool(think),
         "keep_alive": "15m",
         "options": {"temperature": 0.0, "num_predict": num_predict, "num_ctx": 8192},
     }
@@ -1415,8 +1416,9 @@ class NocaPlanner:
             model,
             [{"role": "system", "content": system}, {"role": "user", "content": user}],
             fmt=_PLAN_SCHEMA,
-            num_predict=650,
-            timeout=35.0,
+            think=bool(replan_reason),
+            num_predict=900 if replan_reason else 650,
+            timeout=45.0 if replan_reason else 35.0,
         )
         txt = _strip_think(str(((data.get("message") or {}).get("content")) or ""))
         parsed = json.loads(txt)
@@ -1616,6 +1618,7 @@ class NocaStepExecutor:
         budget = self.max_rounds
         round_num = 0
         last_extend_reason = ""
+        escalate_think = False
 
         while round_num < budget:
             round_num += 1
@@ -1624,13 +1627,18 @@ class NocaStepExecutor:
                     StepOutcome(step.id, step.profile, "stopped", "Stopped by user.", tool_calls=tool_count, duration_s=time.perf_counter() - t0),
                     "",
                 )
+            use_think = escalate_think
+            escalate_think = False
+            if use_think:
+                on_log("meta", f"[{step.id}] thinking deeper...")
             data = await asyncio.to_thread(
                 _ollama_chat,
                 self.base_url,
                 self.model,
                 messages,
                 tools=tools,
-                num_predict=450,
+                think=use_think,
+                num_predict=850 if use_think else 450,
                 timeout=45.0,
             )
             msg = data.get("message") or {}
@@ -1641,6 +1649,7 @@ class NocaStepExecutor:
             messages.append(assistant_entry)
 
             if not tcalls:
+                escalate_think = True
                 messages.append(
                     {
                         "role": "user",
@@ -1702,6 +1711,8 @@ class NocaStepExecutor:
                     if sig == last_call_sig:
                         repeat_streak += 1
                         dup_limit = 5 if fname == "computer_scroll" else 2
+                        if repeat_streak == 1 and fname != "computer_scroll":
+                            escalate_think = True
                         if repeat_streak >= dup_limit:
                             on_log("warn", f"[{step.id}] halted duplicate tool loop: {fname}")
                             return (
@@ -1725,6 +1736,8 @@ class NocaStepExecutor:
                     brief_args = ", ".join(f"{k}={str(v)[:40]!r}" for k, v in fargs.items() if k != "state_id")
                     on_log("cmd", f"[{step.id}] {fname}({brief_args})")
                     result, jpeg = await self.runtime.execute(step.id, fname, fargs)
+                    if not result.get("ok"):
+                        escalate_think = True
                     if result.get("obs_id"):
                         step_obs_ids.append(str(result["obs_id"]))
                     recent_sigs.append(sig)
@@ -1787,6 +1800,7 @@ class NocaStepExecutor:
                 last_extend_reason = reason
                 if grant and add_n > 0:
                     budget += add_n
+                    escalate_think = True
                     on_log("plan", f"[{step.id}] Extended tool budget +{add_n} -> {budget}/{self.max_total_rounds} ({reason})")
                     messages.append(
                         {
