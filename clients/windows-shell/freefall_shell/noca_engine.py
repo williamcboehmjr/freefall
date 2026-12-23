@@ -1480,9 +1480,9 @@ class NocaPlanner:
             model,
             [{"role": "system", "content": system}, {"role": "user", "content": user}],
             fmt=_PLAN_SCHEMA,
-            think=bool(replan_reason),
-            num_predict=900 if replan_reason else 650,
-            timeout=45.0 if replan_reason else 35.0,
+            think=True,
+            num_predict=900 if replan_reason else 750,
+            timeout=45.0,
         )
         txt = _strip_think(str(((data.get("message") or {}).get("content")) or ""))
         parsed = json.loads(txt)
@@ -1629,6 +1629,7 @@ class NocaStepExecutor:
             )
         return (
             "Profile: computer_use.\n"
+            "- Before each action, think briefly (1-2 short sentences max) to confirm the exact button/field matches the user's intent (e.g. private Message button vs public wall post box, popup Close X, exact icon).\n"
             "- ALWAYS call computer_observe() first to get a screenshot and state_id.\n"
             "- Do NOT call computer_observe() again immediately after an action — every action already returns a fresh screenshot and new_state_id.\n"
             "- Pass the latest state_id/new_state_id to computer_click / computer_type / computer_press / computer_scroll.\n"
@@ -1691,9 +1692,9 @@ class NocaStepExecutor:
                     StepOutcome(step.id, step.profile, "stopped", "Stopped by user.", tool_calls=tool_count, duration_s=time.perf_counter() - t0),
                     "",
                 )
-            use_think = escalate_think
+            use_think = escalate_think or (step.profile == "computer_use")
             escalate_think = False
-            if use_think:
+            if use_think and step.profile != "computer_use":
                 on_log("meta", f"[{step.id}] thinking deeper...")
             data = await asyncio.to_thread(
                 _ollama_chat,
@@ -1702,7 +1703,7 @@ class NocaStepExecutor:
                 messages,
                 tools=tools,
                 think=use_think,
-                num_predict=850 if use_think else 450,
+                num_predict=650 if step.profile == "computer_use" else (850 if use_think else 450),
                 timeout=45.0,
             )
             msg = data.get("message") or {}
