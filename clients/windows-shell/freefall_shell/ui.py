@@ -771,14 +771,15 @@ class FreefallPanel(QWidget):
         self.setStyleSheet(build_qss(self._accent))
         self._drag_pos: QPoint | None = None
         self._collapsed = True
-        self._panel_width = 660
-        self._bar_height = 56
+        self._panel_width = 700
+        self._bar_height = 64
         self._dot_mode = False
         self._dot_peek = False
         self._dot_pulse_hi = False
         self._pre_dot_collapsed = True
         self._bar_right_x: int | None = None
         self._bar_top_y: int | None = None
+        self._bar_x: int | None = None
         self._live_on = False
         self._pen_on = False
         self._state = "idle"
@@ -797,14 +798,29 @@ class FreefallPanel(QWidget):
         self._vbox.setContentsMargins(10, 8, 10, 8)
         self._vbox.setSpacing(8)
 
-        # Executing dot (shown ONLY while thinking/acting so the full screen stays unobstructed)
+        # Executing HUD (top-center pulsing dot + semi-transparent live ticker while active)
+        self._dot_wrap = QWidget()
+        dot_lay = QVBoxLayout(self._dot_wrap)
+        dot_lay.setContentsMargins(0, 0, 0, 0)
+        dot_lay.setSpacing(5)
         self._dot_btn = QPushButton("")
         self._dot_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._dot_btn.setFixedSize(24, 24)
+        self._dot_btn.setFixedSize(26, 26)
         self._dot_btn.setToolTip("Freefall is active — click to stop (Esc×2)")
         self._dot_btn.clicked.connect(self._on_dot_click)
-        self._dot_btn.hide()
-        self._vbox.addWidget(self._dot_btn, 0, Qt.AlignmentFlag.AlignCenter)
+        self._live_ticker = QLabel("Working…")
+        self._live_ticker.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._live_ticker.setWordWrap(True)
+        self._live_ticker.setMaximumWidth(400)
+        self._live_ticker.setStyleSheet(
+            "QLabel { background-color: rgba(12, 14, 21, 178); "
+            "border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 10px; "
+            "padding: 4px 12px; font-size: 11px; color: rgba(244, 245, 248, 232); }"
+        )
+        dot_lay.addWidget(self._dot_btn, 0, Qt.AlignmentFlag.AlignHCenter)
+        dot_lay.addWidget(self._live_ticker, 0, Qt.AlignmentFlag.AlignHCenter)
+        self._dot_wrap.hide()
+        self._vbox.addWidget(self._dot_wrap, 0, Qt.AlignmentFlag.AlignHCenter)
 
         # Single top bar (always visible when idle/listening/paused)
         self._bar_widget = QWidget()
@@ -818,7 +834,10 @@ class FreefallPanel(QWidget):
 
         self._input = QLineEdit()
         self._input.setPlaceholderText("Ask or type a task…")
-        self._input.setFixedHeight(28)
+        self._input.setFixedHeight(32)
+        self._input.setStyleSheet(
+            "QLineEdit { padding: 2px 10px; min-height: 26px; font-size: 12.5px; }"
+        )
         self._input.returnPressed.connect(self._submit_input)
 
         self._play_btn = QPushButton("")
@@ -1068,12 +1087,28 @@ class FreefallPanel(QWidget):
         ac, _ = _accent_pair(self._accent)
         if self._dot_pulse_hi:
             self._dot_btn.setStyleSheet(
-                f"QPushButton {{ background: {ac}; border: 2px solid #FFFFFF; border-radius: 12px; }}"
+                f"QPushButton {{ background: {ac}; border: 2px solid #FFFFFF; border-radius: 13px; }}"
             )
         else:
             self._dot_btn.setStyleSheet(
-                f"QPushButton {{ background: {_rgba(ac, 0.72)}; border: 2px solid {_rgba(ac, 0.35)}; border-radius: 12px; }}"
+                f"QPushButton {{ background: {_rgba(ac, 0.78)}; border: 2px solid {_rgba(ac, 0.38)}; border-radius: 13px; }}"
             )
+
+    def _fit_dot_hud(self) -> None:
+        if not self._dot_mode:
+            return
+        self._dot_wrap.adjustSize()
+        hud_w = max(220, min(430, self._live_ticker.sizeHint().width() + 28))
+        hud_h = max(62, self._dot_wrap.sizeHint().height() + 6)
+        self.setMinimumSize(0, 0)
+        self.setMaximumSize(16777215, 16777215)
+        self.setFixedSize(hud_w, hud_h)
+        primary = self.screen() or QGuiApplication.primaryScreen()
+        if primary is not None:
+            geo = primary.availableGeometry()
+            cx = geo.x() + (geo.width() - hud_w) // 2
+            ty = geo.y() + 24
+            self.move(cx, ty)
 
     def _tick_dot_pulse(self) -> None:
         self._dot_pulse_hi = not self._dot_pulse_hi
@@ -1086,31 +1121,19 @@ class FreefallPanel(QWidget):
         if self._dot_mode:
             return
         self._geom_anim.stop()
+        self._bar_x = self.x()
         self._bar_right_x = self.x() + self.width()
         self._bar_top_y = self.y()
         self._pre_dot_collapsed = self._collapsed
         self._dot_mode = True
         self._bar_widget.hide()
         self._body.hide()
-        self._dot_btn.show()
-        self._outer_lay.setContentsMargins(2, 2, 2, 2)
-        self._vbox.setContentsMargins(4, 4, 4, 4)
-        self._card.setStyleSheet(
-            "#glassCard { background-color: rgba(12, 14, 21, 232); "
-            "border: 1px solid rgba(255, 255, 255, 0.16); border-radius: 16px; }"
-        )
+        self._dot_wrap.show()
+        self._outer_lay.setContentsMargins(0, 0, 0, 0)
+        self._vbox.setContentsMargins(0, 0, 0, 0)
+        self._card.setStyleSheet("#glassCard { background: transparent; border: none; }")
         self._style_dot_btn()
-        self.setMinimumSize(0, 0)
-        self.setMaximumSize(16777215, 16777215)
-        self.setFixedSize(36, 36)
-        target_x = int(self._bar_right_x) - 36
-        target_y = int(self._bar_top_y)
-        primary = self.screen() or QGuiApplication.primaryScreen()
-        if primary is not None:
-            geo = primary.availableGeometry()
-            target_x = max(geo.x() + 8, min(target_x, geo.x() + geo.width() - 36 - 8))
-            target_y = max(geo.y() + 8, min(target_y, geo.y() + geo.height() - 36 - 8))
-        self.move(target_x, target_y)
+        self._fit_dot_hud()
         self.update()
         self._dot_pulse_timer.start()
 
@@ -1120,7 +1143,7 @@ class FreefallPanel(QWidget):
         self._geom_anim.stop()
         self._dot_pulse_timer.stop()
         self._dot_mode = False
-        self._dot_btn.hide()
+        self._dot_wrap.hide()
         self._outer_lay.setContentsMargins(6, 6, 6, 6)
         self._vbox.setContentsMargins(10, 8, 10, 8)
         self._card.setStyleSheet(
@@ -1133,8 +1156,8 @@ class FreefallPanel(QWidget):
         self._body.setVisible(not self._collapsed)
         self._collapse_btn.setText("▾" if self._collapsed else "▴")
         self._refit_height()
-        if self._bar_right_x is not None and self._bar_top_y is not None:
-            target_x = int(self._bar_right_x) - self.width()
+        if self._bar_x is not None and self._bar_top_y is not None:
+            target_x = int(self._bar_x)
             target_y = int(self._bar_top_y)
             primary = self.screen() or QGuiApplication.primaryScreen()
             if primary is not None:
@@ -1406,7 +1429,14 @@ class FreefallPanel(QWidget):
             "warn": "!",
             "error": "✕",
         }.get(kind, "·")
-        self._log.appendPlainText(f"{prefix} {msg}")
+        line = f"{prefix} {msg}"
+        self._log.appendPlainText(line)
+        clean = (msg or "").replace("\n", " ").strip()
+        if clean:
+            short = clean if len(clean) <= 95 else clean[:92] + "…"
+            self._live_ticker.setText(f"{prefix} {short}")
+            if self._dot_mode:
+                self._fit_dot_hud()
 
     def set_screenshot(self, jpeg_bytes: bytes) -> None:
         pix = QPixmap()
