@@ -154,6 +154,37 @@ def _strip_think(text: str) -> str:
     return cleaned.strip()
 
 
+def _parse_json_lenient(raw_text: str) -> Any:
+    """Parse JSON from model output, stripping <think> tags, markdown fences, and prose wrappers."""
+    cleaned = _strip_think(raw_text or "")
+    if not cleaned:
+        raise ValueError("Empty model output")
+    # Strip markdown code fences if present
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.I | re.S).strip()
+    if not cleaned:
+        raise ValueError("Empty JSON after stripping markdown fences")
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        pass
+    # Try locating the first valid JSON object anywhere in the text
+    dec = json.JSONDecoder()
+    for idx, ch in enumerate(cleaned):
+        if ch == "{":
+            try:
+                obj, _end = dec.raw_decode(cleaned, idx)
+                if isinstance(obj, dict):
+                    return obj
+            except json.JSONDecodeError:
+                continue
+    # Last resort: slice between first '{' and last '}' and raise original error if still truncated
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end > start:
+        return json.loads(cleaned[start : end + 1])
+    return json.loads(cleaned)
+
+
 def repair_tool_arguments(raw_args: Any, parameters_schema: dict[str, Any] | None) -> dict[str, Any]:
     """Conservatively decode JSON-encoded strings and coerce numeric/boolean scalars per schema."""
     if isinstance(raw_args, str):
@@ -1480,12 +1511,48 @@ class NocaPlanner:
             model,
             [{"role": "system", "content": system}, {"role": "user", "content": user}],
             fmt=_PLAN_SCHEMA,
-            think=True,
-            num_predict=900 if replan_reason else 750,
-            timeout=45.0,
+            think=bool(replan_reason),
+            num_predict=2000 if replan_reason else 1400,
+            timeout=50.0,
         )
-        txt = _strip_think(str(((data.get("message") or {}).get("content")) or ""))
-        parsed = json.loads(txt)
+        msg_obj = data.get("message") or {}
+        raw_txt = str(msg_obj.get("content") or "")
+        try:
+            parsed = _parse_json_lenient(raw_txt)
+        except Exception as first_exc:
+            raw_thinking = str(msg_obj.get("thinking") or "")
+            print(
+                f"[NocaPlanner] JSON parse failed ({first_exc}); raw_content={raw_txt[:300]!r} "
+                f"thinking_len={len(raw_thinking)} done_reason={data.get('done_reason')!r} — retrying think=False",
+                file=sys.stderr,
+                flush=True,
+            )
+            retry_msgs = [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user + "\n\nRespond ONLY with valid JSON matching the schema. No prose, no markdown."},
+            ]
+            data2 = _ollama_chat(
+                base_url,
+                model,
+                retry_msgs,
+                fmt=_PLAN_SCHEMA,
+                think=False,
+                num_predict=1400,
+                timeout=45.0,
+            )
+            raw_txt2 = str(((data2.get("message") or {}).get("content")) or "")
+            try:
+                parsed = _parse_json_lenient(raw_txt2)
+            except Exception as second_exc:
+                print(
+                    f"[NocaPlanner] Retry JSON parse failed ({second_exc}); raw_content={raw_txt2[:300]!r} "
+                    f"done_reason={data2.get('done_reason')!r}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                raise ValueError(
+                    f"{second_exc} (raw={raw_txt2[:120]!r}, first_err={first_exc})"
+                ) from second_exc
         raw_steps = parsed.get("steps") if isinstance(parsed, dict) else []
         out: list[NocaStep] = []
         valid_ids: set[str] = set()
@@ -1677,6 +1744,7 @@ class NocaStepExecutor:
         tool_count = 0
         last_call_sig = ""
         repeat_streak = 0
+        step_details_streak = 0
         step_obs_ids: list[str] = []
         recent_sigs: list[str] = []
         recent_history: list[dict[str, Any]] = []
@@ -1703,8 +1771,8 @@ class NocaStepExecutor:
                 messages,
                 tools=tools,
                 think=use_think,
-                num_predict=650 if step.profile == "computer_use" else (850 if use_think else 450),
-                timeout=45.0,
+                num_predict=1200 if step.profile == "computer_use" else (1400 if use_think else 500),
+                timeout=50.0,
             )
             msg = data.get("message") or {}
             tcalls = msg.get("tool_calls") or []
@@ -1773,6 +1841,33 @@ class NocaStepExecutor:
 
                     sig_args = {k: v for k, v in fargs.items() if k != "state_id"}
                     sig = f"{fname}:{json.dumps(sig_args, sort_keys=True, default=str)}"
+                    if fname == "step_details":
+                        step_details_streak += 1
+                        if step_details_streak >= 3:
+                            on_log("warn", f"[{step.id}] halted step_details no-action loop ({step_details_streak} consecutive)")
+                            return (
+                                StepOutcome(
+                                    step.id,
+                                    step.profile,
+                                    "failed",
+                                    "Halted early: repeated step_details calls without taking any action.",
+                                    evidence_ids=step_obs_ids[-3:],
+                                    error="step_details_loop",
+                                    tool_calls=tool_count,
+                                    duration_s=time.perf_counter() - t0,
+                                ),
+                                "",
+                            )
+                        if step_details_streak == 2:
+                            escalate_think = True
+                            messages.append(
+                                {
+                                    "role": "user",
+                                    "content": "Stop calling step_details. Execute a real action tool right now, or call terminate(status='blocked', ...).",
+                                }
+                            )
+                    else:
+                        step_details_streak = 0
                     if sig == last_call_sig:
                         repeat_streak += 1
                         dup_limit = 5 if fname == "computer_scroll" else 2
