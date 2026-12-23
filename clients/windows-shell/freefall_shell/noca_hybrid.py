@@ -15,8 +15,10 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -26,7 +28,9 @@ from urllib.parse import quote_plus, urlsplit
 
 import httpx
 
+from .platform_utils import subprocess_creation_flags
 from .settings import RUNS_DIR, get_gemini_api_key, get_ollama_base_url, list_ollama_models
+from . import win_open as _win_open
 from .win_open import _normalize_url_target, foreground_display, open_target_with_hwnd
 
 Profile = Literal["browser", "terminal", "computer"]
@@ -125,7 +129,7 @@ _BLOCKED_PATH_TOKENS = (
 
 _BLOCKED_SHELL_TOKENS = (";", "&&", "||", "|", "`", "$(", ">", "<", "\n", "\r")
 
-_SAFE_COMMANDS = frozenset(
+_SAFE_COMMANDS_POSIX = frozenset(
     {
         "ls",
         "pwd",
@@ -146,6 +150,23 @@ _SAFE_COMMANDS = frozenset(
         "find",
     }
 )
+_SAFE_COMMANDS_WIN = frozenset(
+    {
+        "where",
+        "whoami",
+        "hostname",
+        "tasklist",
+        "ipconfig",
+        "systeminfo",
+        "findstr",
+        "tree",
+    }
+)
+_SAFE_COMMANDS = _SAFE_COMMANDS_POSIX
+
+
+def _safe_commands_for_platform() -> frozenset[str]:
+    return _SAFE_COMMANDS_WIN if sys.platform == "win32" else _SAFE_COMMANDS_POSIX
 
 _EXTRA_INTENT_RE = re.compile(
     r"\b(?:and\s+(?:then\s+)?(?:click|type|search|find|read|check|scroll|login|log\s+in|sign\s+in|"
@@ -229,13 +250,137 @@ def _extract_host(url: str) -> str:
         return ""
 
 
+_BROWSER_TERMS: dict[str, tuple[str, ...]] = {
+    "Google Chrome": ("chrome", "google chrome"),
+    "Microsoft Edge": ("msedge", "microsoft edge", "edge"),
+    "Brave Browser": ("brave", "brave browser"),
+    "Arc": ("arc",),
+    "Firefox": ("firefox", "mozilla firefox"),
+}
+_BROWSER_EXES: dict[str, str] = {
+    "Google Chrome": "chrome.exe",
+    "Microsoft Edge": "msedge.exe",
+    "Brave Browser": "brave.exe",
+    "Firefox": "firefox.exe",
+}
+
+
 def _resolve_browser_name(raw: str | None) -> str:
     clean = (raw or "").strip().lower()
     if clean in _SAFARI_ALIASES:
         return "Safari"
+    if clean in ("firefox", "mozilla firefox"):
+        return "Firefox"
     if clean in _CHROMIUM_APPS:
         return _CHROMIUM_APPS[clean]
     return "Google Chrome"
+
+
+def _win_browser_uia(browser: str, mode: str = "read", query: str = "", timeout_s: float = 1.5) -> dict[str, Any]:
+    """Query Windows UIA on a browser window (address bar URL / tabs / switch tab) with strict timeout."""
+    if sys.platform != "win32":
+        return {}
+    terms = _BROWSER_TERMS.get(browser, ("chrome", "google chrome"))
+    hwnd, title = _win_open.find_browser_hwnd(terms)
+    if not hwnd:
+        fg_hwnd, fg_title, _ = foreground_display()
+        if fg_hwnd:
+            hwnd, title = fg_hwnd, fg_title
+    if not hwnd:
+        return {}
+    box: dict[str, Any] = {"hwnd": hwnd, "title": title}
+
+    def _worker() -> None:
+        try:
+            import comtypes
+            import comtypes.client
+
+            comtypes.CoInitialize()
+            try:
+                mod = comtypes.client.GetModule("UIAutomationCore.dll")
+                uia = comtypes.client.CreateObject(mod.CUIAutomation, interface=mod.IUIAutomation)
+                root = uia.ElementFromHandle(hwnd)
+                if root is None:
+                    return
+                if mode == "read":
+                    cond = uia.CreatePropertyCondition(mod.UIA_ControlTypePropertyId, 50004)
+                    arr = root.FindAll(mod.TreeScope_Subtree, cond)
+                    if arr is not None:
+                        fallback_url = ""
+                        for i in range(min(int(arr.Length), 40)):
+                            el = arr.GetElement(i)
+                            try:
+                                name = str(el.CurrentName or "").lower()
+                                vp = el.GetCurrentPropertyValue(mod.UIA_ValueValuePropertyId)
+                                val = str(vp).strip() if isinstance(vp, str) else ""
+                            except Exception:
+                                continue
+                            if not val:
+                                continue
+                            if "address" in name or "search or enter" in name:
+                                norm = _normalize_url_target(val)
+                                if norm:
+                                    box["url"] = norm
+                                    return
+                            elif not fallback_url:
+                                norm = _normalize_url_target(val)
+                                if norm:
+                                    fallback_url = norm
+                        if fallback_url:
+                            box["url"] = fallback_url
+                elif mode in ("list", "switch"):
+                    cond = uia.CreatePropertyCondition(mod.UIA_ControlTypePropertyId, 50019)
+                    arr = root.FindAll(mod.TreeScope_Subtree, cond)
+                    tabs: list[dict[str, str]] = []
+                    q = (query or "").strip().lower()
+                    if arr is not None:
+                        for i in range(min(int(arr.Length), 80)):
+                            el = arr.GetElement(i)
+                            try:
+                                tname = str(el.CurrentName or "").strip()
+                            except Exception:
+                                continue
+                            if not tname:
+                                continue
+                            tabs.append({"ref": f"win:{i + 1}", "title": tname, "url": ""})
+                            if mode == "switch" and q and q in tname.lower() and "matched" not in box:
+                                switched = False
+                                try:
+                                    pat = el.GetCurrentPattern(mod.UIA_SelectionItemPatternId)
+                                    if pat is not None:
+                                        sel = pat.QueryInterface(mod.IUIAutomationSelectionItemPattern)
+                                        sel.Select()
+                                        switched = True
+                                except Exception:
+                                    pass
+                                if not switched:
+                                    try:
+                                        pat = el.GetCurrentPattern(mod.UIA_InvokePatternId)
+                                        if pat is not None:
+                                            inv = pat.QueryInterface(mod.IUIAutomationInvokePattern)
+                                            inv.Invoke()
+                                            switched = True
+                                    except Exception:
+                                        pass
+                                if switched:
+                                    try:
+                                        _win_open._bring_to_front(hwnd)
+                                    except Exception:
+                                        pass
+                                    box["matched"] = {"ref": f"win:{i + 1}", "title": tname, "url": ""}
+                    box["tabs"] = tabs
+            finally:
+                try:
+                    comtypes.CoUninitialize()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    th = threading.Thread(target=_worker, name="FreefallWinBrowserUIA", daemon=True)
+    th.start()
+    th.join(timeout=timeout_s)
+    return box
 
 
 def _is_path_blocked(path_str: str) -> str | None:
@@ -248,6 +393,10 @@ def _is_path_blocked(path_str: str) -> str | None:
 
 class BrowserController:
     """NOCA browser_use profile: deterministic URL navigation & tab inspection."""
+
+    def __init__(self) -> None:
+        self._last_opened_url: str = ""
+        self._last_opened_browser: str = "Google Chrome"
 
     def _active_tab_info_mac(self, browser: str) -> tuple[str, str]:
         b = _escape_applescript(browser)
@@ -283,14 +432,62 @@ class BrowserController:
         want_host = _extract_host(norm)
 
         if sys.platform != "darwin":
-            ok, msg, hwnd = open_target_with_hwnd(norm)
-            time.sleep(1.5)
+            exe_name = _BROWSER_EXES.get(target_browser, "")
+            exe_path = ""
+            if exe_name:
+                try:
+                    exe_path = _win_open._find_app_path_exe(exe_name) or ""
+                except Exception:
+                    exe_path = ""
+                if not exe_path:
+                    exe_path = shutil.which(exe_name) or ""
+            hwnd = 0
+            if exe_path:
+                try:
+                    subprocess.Popen(
+                        [exe_path, norm],
+                        close_fds=True,
+                        creationflags=subprocess_creation_flags(),
+                    )
+                    ok, msg = True, f"launched {Path(exe_path).name}"
+                    time.sleep(1.5)
+                    hwnd, _title = _win_open.find_browser_hwnd(_BROWSER_TERMS.get(target_browser, ("chrome",)))
+                    if hwnd:
+                        try:
+                            _win_open._bring_to_front(hwnd)
+                        except Exception:
+                            pass
+                except Exception as exc:
+                    ok, msg, hwnd = open_target_with_hwnd(norm)
+                    if not ok:
+                        msg = f"{exc}; {msg}"
+                    time.sleep(1.5)
+            else:
+                ok, msg, hwnd = open_target_with_hwnd(norm)
+                time.sleep(1.5)
+
+            if ok:
+                self._last_opened_url = norm
+                self._last_opened_browser = target_browser
+            uia_info = _win_browser_uia(target_browser, mode="read") if ok else {}
+            fg_hwnd, fg_title, _ = foreground_display()
+            active_url = str(uia_info.get("url") or norm)
+            active_title = str(uia_info.get("title") or fg_title or "")
+            final_hwnd = int(uia_info.get("hwnd") or hwnd or fg_hwnd or 0)
+            label = f"{active_title} ({active_url})" if active_title else active_url
             return StepEvidence(
                 step_id,
                 "browser",
                 bool(ok),
-                f"Opened {norm} ({msg})" if ok else f"Failed to open {norm}: {msg}",
-                {"browser": target_browser, "url": norm, "hwnd": hwnd},
+                f"Opened {label} in {target_browser} ({msg})" if ok else f"Failed to open {norm}: {msg}",
+                {
+                    "browser": target_browser,
+                    "requested_url": norm,
+                    "url": active_url,
+                    "title": active_title,
+                    "host_matched": bool(ok),
+                    "hwnd": final_hwnd,
+                },
             )
 
         b_esc = _escape_applescript(target_browser)
@@ -464,7 +661,18 @@ class BrowserController:
     def list_tabs(self, step_id: int, browser: str = "Google Chrome") -> StepEvidence:
         target_browser = _resolve_browser_name(browser)
         if sys.platform != "darwin":
-            return StepEvidence(step_id, "browser", False, "Tab listing is only implemented on macOS AppleScript.", {})
+            info = _win_browser_uia(target_browser, mode="list")
+            tabs = info.get("tabs") or []
+            if tabs:
+                summary = f"{len(tabs)} tabs in {target_browser}: " + "; ".join(t["title"][:40] for t in tabs[:6])
+                return StepEvidence(step_id, "browser", True, summary, {"browser": target_browser, "tabs": tabs})
+            return StepEvidence(
+                step_id,
+                "browser",
+                False,
+                f"No open tabs discovered via Windows UIA in {target_browser}.",
+                {"browser": target_browser},
+            )
         b_esc = _escape_applescript(target_browser)
         if target_browser == "Safari":
             script = (
@@ -511,8 +719,26 @@ class BrowserController:
     def switch_tab(self, step_id: int, query: str, browser: str = "Google Chrome") -> StepEvidence:
         q = (query or "").strip().lower()
         target_browser = _resolve_browser_name(browser)
-        if sys.platform != "darwin" or not q:
+        if not q:
             return StepEvidence(step_id, "browser", False, f"Cannot switch tab for query '{query}'", {})
+        if sys.platform != "darwin":
+            info = _win_browser_uia(target_browser, mode="switch", query=q)
+            matched = info.get("matched")
+            if isinstance(matched, dict):
+                return StepEvidence(
+                    step_id,
+                    "browser",
+                    True,
+                    f"Switched to {matched.get('title', '')} in {target_browser}",
+                    {"browser": target_browser, **matched},
+                )
+            return StepEvidence(
+                step_id,
+                "browser",
+                False,
+                f"No tab matching '{query}' in {target_browser} via Windows UIA.",
+                {"browser": target_browser, "query": query},
+            )
         listed = self.list_tabs(step_id, target_browser)
         if not listed.ok:
             return listed
@@ -552,7 +778,22 @@ class BrowserController:
     def read_tab(self, step_id: int, browser: str = "Google Chrome", max_chars: int = 2500) -> StepEvidence:
         target_browser = _resolve_browser_name(browser)
         if sys.platform != "darwin":
-            return StepEvidence(step_id, "browser", False, "read_tab requires macOS AppleScript", {})
+            info = _win_browser_uia(target_browser, mode="read")
+            url = str(info.get("url") or self._last_opened_url or "").strip()
+            title = str(info.get("title") or "").strip()
+            if not title:
+                _fg_hwnd, fg_title, _ = foreground_display()
+                title = str(fg_title or "").strip()
+            if not url and not title:
+                return StepEvidence(step_id, "browser", False, f"No active tab detected in {target_browser}", {})
+            summary = f"Active tab: {title} ({url})" if url else f"Active window: {title}"
+            return StepEvidence(
+                step_id,
+                "browser",
+                True,
+                summary,
+                {"browser": target_browser, "url": url, "title": title, "text_excerpt": ""},
+            )
         url, title = self._active_tab_info_mac(target_browser)
         if not url and not title:
             return StepEvidence(step_id, "browser", False, f"No active tab in {target_browser}", {})
@@ -641,11 +882,16 @@ class TerminalController:
         blocked = _is_path_blocked(raw)
         if blocked:
             return StepEvidence(step_id, "terminal", False, f"Denied: {blocked}", {"cmd": raw})
+        is_win = sys.platform == "win32"
         try:
-            argv = shlex.split(raw)
+            argv = shlex.split(raw, posix=not is_win)
         except ValueError as exc:
             return StepEvidence(step_id, "terminal", False, f"Malformed command: {exc}", {"cmd": raw})
-        if not argv or argv[0] not in _SAFE_COMMANDS:
+        if is_win:
+            argv = [a.strip('"') for a in argv if a]
+        allowed = _safe_commands_for_platform()
+        exe_key = (argv[0].lower() if is_win else argv[0]) if argv else ""
+        if not argv or exe_key not in allowed:
             exe = argv[0] if argv else ""
             return StepEvidence(
                 step_id,
@@ -655,7 +901,14 @@ class TerminalController:
                 {"cmd": raw},
             )
         try:
-            res = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, shell=False)
+            res = subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                shell=False,
+                creationflags=subprocess_creation_flags(),
+            )
             out = (res.stdout or "").strip()
             err = (res.stderr or "").strip()
             ok = res.returncode == 0
@@ -934,6 +1187,8 @@ class HybridPlanner:
                 active_mod = prov_clean.split(":", 1)[1].strip() if is_ollama else ""
                 if active_mod and "mai-ui" not in active_mod.lower():
                     model = active_mod
+                elif "qwen3.5:9b" in avail:
+                    model = "qwen3.5:9b"
                 elif "ui-venus-2:9b" in avail:
                     model = "ui-venus-2:9b"
                 elif "gemma4:12b" in avail:

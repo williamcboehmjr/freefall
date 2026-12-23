@@ -615,6 +615,7 @@ class FreefallShell(QObject):
 
     def _on_model_changed(self, provider: str) -> None:
         self.settings.provider = provider
+        self.panel.set_model(provider)
         save_settings(self.settings)
         self.panel.append_log("meta", f"Planner model switched to {provider}")
 

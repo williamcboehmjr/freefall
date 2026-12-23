@@ -4,6 +4,10 @@ A minimal, dark-glass **PySide6** desktop shell around **Freefall** (`freefall.l
 
 ## Highlights
 
+- **NOCA Engine & Hybrid Orchestrator (`freefall_shell/noca_engine.py`, `freefall_shell/noca_hybrid.py`)**:
+  - Default local-first backend powered by **`ollama:qwen3.5:9b`** (native JSON tool calling) across three isolated profiles: `browser_use` (AppleScript on macOS, native launch + Windows UIA address bar/tab control on Windows, DOM HTML inspection, direct HTTP downloads), `terminal_use` (safe allowlisted OS commands with `CREATE_NO_WINDOW` on Windows, native app launch, file/image stat verification), and `computer_use` (state-bound `0..1000` grid screenshots + actions with duplicate-call loop protection), verified by an evidence-gated Assessor.
+- **Unified Collapsible Floating Bar & Executing Dot (`freefall_shell/ui.py`, `freefall_shell/app.py`)**:
+  - Single compact `660×56` floating dark-glass bar with expandable/collapsible sections (`Transcript + Plan`, `Live Log`, `Screen Preview`), model switcher dropdown (`Ollama` + `Gemini`), and automatic morphing into a pulsing `36×36` dot while executing (`thinking`/`acting`) so the full screen stays unobstructed — click the dot anytime to peek at the drawer and transport controls.
 - **Windows UI Automation Grounding (`freefall_shell/uia.py`)**:
   - Dedicated COM STA worker using `UIAutomationCore.dll` (`FindAllBuildCache` + `IUIAutomationCacheRequest`) to map live window controls (`Button`, `Edit`, `Hyperlink`, `TabItem`, `MenuItem`, `CheckBox`, `ComboBox`, etc.) directly to Freefall `AXRole` candidates in **~100 ms** cold (**<1 ms** cached).
   - Paired with `FastResolver` (`wait_s=0.0` + exact-role tie-breaking, e.g. `"New Tab button"` → `AXButton` instead of `AXTab`) in `freefall_shell/live_engine.py`, UIA misses fall straight through to `ProviderGrounder` (`gemini:gemini-3.5-flash-lite`) with zero polling delay, while emitting live `[UIA X ms]` / `[Vision X ms]` latency badges.
@@ -37,9 +41,21 @@ Requires Python 3.11+ with `freefall` (v0.2.0+) installed and `GEMINI_API_KEY` s
 
 ```powershell
 cd clients\windows-shell
+.\scripts\build_windows.ps1 -PullModel
+# Optional standalone exe build:
+.\scripts\build_windows.ps1 -BuildExe
+```
+
+Or run manually from an existing venv:
+
+```powershell
+cd clients\windows-shell
 python -m venv --system-site-packages .venv
+.\.venv\Scripts\python.exe -m pip install -e ..\..
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe -B -m freefall_shell.app
+# Optional Brain server for MCP clients:
+.\.venv\Scripts\python.exe -B -m freefall_shell.serve_brain --host 127.0.0.1 --port 8765
 ```
 
 > If you installed the official Windows Freefall bundle at `C:\Program Files\Freefall`, use its bundled interpreter (`C:\Program Files\Freefall\brain\python\python.exe -m venv --system-site-packages .venv`) so `freefall` and all providers are available automatically.

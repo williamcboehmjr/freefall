@@ -94,9 +94,15 @@ _CHECK_WHITE_SVG = (_ASSETS_DIR / "check_white.svg").as_posix()
 
 def build_qss(accent_hex: str = "#6366F1") -> str:
     ac, _ = _accent_pair(accent_hex)
+    if sys.platform == "darwin":
+        ui_font = '"-apple-system", "SF Pro Text", sans-serif'
+        mono_font = '"SF Mono", "Menlo", monospace'
+    else:
+        ui_font = '"Segoe UI Variable", "Segoe UI", sans-serif'
+        mono_font = '"Cascadia Mono", "Consolas", monospace'
     return f"""
 * {{
-    font-family: "-apple-system", "SF Pro Text", "Segoe UI Variable", "Segoe UI", sans-serif;
+    font-family: {ui_font};
     color: #F4F5F8;
 }}
 QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {{
@@ -152,7 +158,7 @@ QPlainTextEdit {{
     border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 10px;
     padding: 8px 10px;
-    font-family: "SF Mono", "Menlo", "Cascadia Mono", "Consolas", monospace;
+    font-family: {mono_font};
     font-size: 11px;
     color: #D6DBE8;
 }}
@@ -1073,7 +1079,7 @@ class FreefallPanel(QWidget):
 
     def _on_dot_click(self) -> None:
         self._dot_peek = True
-        self._exit_dot_mode(restore_collapsed=self._pre_dot_collapsed)
+        self._exit_dot_mode(restore_collapsed=False)
 
     def _enter_dot_mode(self) -> None:
         if self._dot_mode:
@@ -1096,12 +1102,21 @@ class FreefallPanel(QWidget):
         self.setMinimumSize(0, 0)
         self.setMaximumSize(16777215, 16777215)
         self.setFixedSize(36, 36)
-        self.move(max(8, int(self._bar_right_x) - 36), max(8, int(self._bar_top_y)))
+        target_x = int(self._bar_right_x) - 36
+        target_y = int(self._bar_top_y)
+        primary = self.screen() or QGuiApplication.primaryScreen()
+        if primary is not None:
+            geo = primary.availableGeometry()
+            target_x = max(geo.x() + 8, min(target_x, geo.x() + geo.width() - 36 - 8))
+            target_y = max(geo.y() + 8, min(target_y, geo.y() + geo.height() - 36 - 8))
+        self.move(target_x, target_y)
+        self.update()
         self._dot_pulse_timer.start()
 
     def _exit_dot_mode(self, restore_collapsed: bool | None = None) -> None:
         if not self._dot_mode:
             return
+        self._geom_anim.stop()
         self._dot_pulse_timer.stop()
         self._dot_mode = False
         self._dot_btn.hide()
@@ -1126,6 +1141,7 @@ class FreefallPanel(QWidget):
                 target_x = max(geo.x() + 8, min(target_x, geo.x() + geo.width() - self.width() - 8))
                 target_y = max(geo.y() + 8, min(target_y, geo.y() + geo.height() - self.height() - 8))
             self.move(target_x, target_y)
+        self.update()
 
     def set_live(self, on: bool) -> None:
         self._live_on = bool(on)
@@ -1328,9 +1344,15 @@ class FreefallPanel(QWidget):
             if not self._dot_mode and not self._dot_peek:
                 self._enter_dot_mode()
         else:
+            was_peeking = self._dot_peek
             self._dot_peek = False
             if self._dot_mode:
                 self._exit_dot_mode(restore_collapsed=self._pre_dot_collapsed)
+            elif was_peeking and self._collapsed != self._pre_dot_collapsed:
+                self._collapsed = self._pre_dot_collapsed
+                self._body.setVisible(not self._collapsed)
+                self._collapse_btn.setText("▾" if self._collapsed else "▴")
+                self._refit_height()
 
     def set_token_usage(self, usage: dict) -> None:
         total = int(usage.get("total") or 0)
@@ -2221,13 +2243,19 @@ class SettingsDialog(QDialog):
         self._show_log.setChecked(s.show_live_log)
         self._show_prev = QCheckBox("Show Screen Preview thumbnail")
         self._show_prev.setChecked(s.show_preview)
-        self._use_uia = QCheckBox("Use Windows UI Automation (~15 ms local grounding)")
+        os_name = "macOS" if sys.platform == "darwin" else "Windows"
+        uia_label = (
+            "Use macOS Accessibility (~15 ms local grounding)"
+            if sys.platform == "darwin"
+            else "Use Windows UI Automation (~15 ms local grounding)"
+        )
+        self._use_uia = QCheckBox(uia_label)
         self._use_uia.setChecked(s.use_uia)
         self._instant_cmds = QCheckBox("Enable zero-LLM Instant Commands (open, scroll, tabs, zoom)")
         self._instant_cmds.setChecked(s.instant_commands)
         self._hybrid_mode = QCheckBox("NOCA Hybrid Orchestrator (Browser + Terminal + Computer profiles)")
         self._hybrid_mode.setChecked(bool(getattr(s, "hybrid_mode", True)))
-        self._start_login = QCheckBox("Start Freefall minimized to tray on Windows login")
+        self._start_login = QCheckBox(f"Start Freefall minimized to tray on {os_name} login")
         self._start_login.setChecked(s.start_on_login)
 
         v_gen.insertWidget(v_gen.count() - 1, self._ptt)

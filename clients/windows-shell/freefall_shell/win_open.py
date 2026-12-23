@@ -37,6 +37,8 @@ _ALIASES: dict[str, tuple[str, ...]] = {
     "google chrome": ("chrome", "google chrome"),
     "edge": ("msedge", "microsoft edge", "edge"),
     "microsoft edge": ("msedge", "microsoft edge"),
+    "brave": ("brave", "brave browser"),
+    "brave browser": ("brave", "brave browser"),
     "firefox": ("firefox", "mozilla firefox"),
     "vscode": ("code", "visual studio code"),
     "vs code": ("code", "visual studio code"),
@@ -64,6 +66,8 @@ _EXE_MAP: dict[str, str] = {
     "google chrome": "chrome.exe",
     "edge": "msedge.exe",
     "microsoft edge": "msedge.exe",
+    "brave": "brave.exe",
+    "brave browser": "brave.exe",
     "firefox": "firefox.exe",
     "vscode": "Code.exe",
     "vs code": "Code.exe",
@@ -492,6 +496,64 @@ def describe_open_windows(max_chars: int = 800) -> str:
         pass
     out = "Open windows across monitors: " + ("; ".join(rows[:14]) if rows else "(none)")
     return out[:max_chars]
+
+
+def find_browser_hwnd(terms: tuple[str, ...]) -> tuple[int, str]:
+    """Return top-Z visible browser (hwnd, title) matching `terms` without stealing focus."""
+    if sys.platform != "win32" or win32gui is None:
+        return 0, ""
+    own_pid = os.getpid()
+    matches: list[tuple[int, int, str]] = []
+    norm_terms = tuple(t.lower() for t in terms if t)
+
+    def _enum(hwnd: int, _extra: Any) -> bool:
+        if not win32gui.IsWindowVisible(hwnd):
+            return True
+        ex_style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+        if ex_style & win32con.WS_EX_TOOLWINDOW:
+            return True
+        title = (win32gui.GetWindowText(hwnd) or "").strip()
+        if not title:
+            return True
+        try:
+            _, pid = win32process.GetWindowThreadProcessId(hwnd)
+            if pid == own_pid:
+                return True
+            l, t, r, b = win32gui.GetWindowRect(hwnd)
+        except Exception:
+            return True
+        if (r - l) < 80 or (b - t) < 60:
+            return True
+
+        stem = _proc_exe_stem(pid)
+        t_low = title.lower()
+        is_browser_chrome = "chrome" in norm_terms and "remote desktop" not in " ".join(norm_terms)
+        if is_browser_chrome:
+            if "google chrome" in t_low:
+                matches.append((0, hwnd, title))
+            return True
+        is_browser_edge = "msedge" in norm_terms
+        if is_browser_edge and stem == "msedge" and "edge" not in t_low:
+            return True
+
+        for idx, term in enumerate(norm_terms):
+            if stem == term:
+                matches.append((idx, hwnd, title))
+                return True
+            if term in t_low:
+                matches.append((10 + idx, hwnd, title))
+                return True
+        return True
+
+    try:
+        win32gui.EnumWindows(_enum, None)
+    except Exception:
+        pass
+    if not matches:
+        return 0, ""
+    matches.sort(key=lambda item: item[0])
+    _, hwnd, title = matches[0]
+    return int(hwnd), title
 
 
 def _focus_existing_window(terms: tuple[str, ...]) -> tuple[bool, str, int]:

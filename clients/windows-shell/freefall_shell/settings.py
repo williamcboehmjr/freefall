@@ -108,9 +108,9 @@ class AppSettings:
     start_on_login: bool = False
 
     # Models
-    provider: str = "gemini:gemini-4-hydrogen"
+    provider: str = "ollama:qwen3.5:9b"
     live_model: str = "gemini-4-live"
-    grounder: str = "gemini:gemini-3.5-flash-lite"
+    grounder: str = "ollama:qwen3.5:9b"
     ollama_base_url: str = "http://127.0.0.1:11434"
     max_turns: int = 20
     max_tokens: int = 2048

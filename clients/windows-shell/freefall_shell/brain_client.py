@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import struct
+import sys
 import threading
 import time
 import uuid
@@ -162,7 +163,7 @@ class BrainClientBridge(QObject):
                             "drive_consent": consent,
                             "capabilities": ["draw"],
                             "confirmations": bool(self._settings.confirm_destructive),
-                            "platform": "windows",
+                            "platform": "macos" if sys.platform == "darwin" else "windows",
                             "displays": displays,
                         },
                     )
