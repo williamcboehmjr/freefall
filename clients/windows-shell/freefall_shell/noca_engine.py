@@ -1310,6 +1310,18 @@ _ASSESS_SCHEMA: dict[str, Any] = {
     "required": ["verdict", "summary", "missing", "cited_evidence"],
 }
 
+_EXTEND_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "extend": {"type": "boolean"},
+        "add_rounds": {"type": "integer"},
+        "progress_made": {"type": "boolean"},
+        "stuck_in_loop": {"type": "boolean"},
+        "reason": {"type": "string"},
+    },
+    "required": ["extend", "add_rounds", "progress_made", "stuck_in_loop", "reason"],
+}
+
 
 class NocaPlanner:
     """Produces typed dependency-ordered plans (and replans) across NOCA execution profiles."""
@@ -1391,11 +1403,85 @@ class NocaStepExecutor:
         base_url: str,
         runtime: NocaToolRuntime,
         max_rounds: int = 10,
+        max_total_rounds: int = 40,
     ) -> None:
         self.model = model
         self.base_url = base_url
         self.runtime = runtime
         self.max_rounds = max_rounds
+        self.max_total_rounds = max(max_rounds, max_total_rounds)
+
+    @staticmethod
+    def _recent_is_looping(sigs: list[str]) -> str:
+        """Deterministic anti-loop guard: detect repeated single or alternating A/B calls."""
+        if len(sigs) >= 4:
+            tail4 = sigs[-4:]
+            if len(set(tail4)) == 1:
+                return f"repeated identical call ({tail4[-1][:60]})"
+            if tail4[0] == tail4[2] and tail4[1] == tail4[3]:
+                return "alternating 2-action loop"
+            # 3 of last 4 identical
+            for s in set(tail4):
+                if tail4.count(s) >= 3:
+                    return f"3 of last 4 calls identical ({s[:60]})"
+        return ""
+
+    def _should_extend(
+        self,
+        task: str,
+        step: NocaStep,
+        history: list[dict[str, Any]],
+        sigs: list[str],
+        budget: int,
+    ) -> tuple[bool, int, str]:
+        """Ask the model whether genuine forward progress justifies granting more tool rounds."""
+        loop_reason = self._recent_is_looping(sigs)
+        if loop_reason:
+            return False, 0, f"denied (loop detected: {loop_reason})"
+        remaining_cap = self.max_total_rounds - budget
+        if remaining_cap <= 0:
+            return False, 0, f"denied (hit ceiling {self.max_total_rounds})"
+        recent_txt = json.dumps(history[-10:], ensure_ascii=False, default=str)[:3000]
+        system = (
+            "You are deciding whether a desktop-agent step that hit its current tool-call budget "
+            "should be granted MORE tool calls to finish.\n"
+            "Rules:\n"
+            "- Set extend=true, progress_made=true, stuck_in_loop=false ONLY if recent actions show real "
+            "forward progress (changing windows, loading pages, typing, finding elements, navigating toward the goal).\n"
+            "- Set extend=false, stuck_in_loop=true if it is repeating failed actions, clicking wrong areas without change, or spinning.\n"
+            f"- add_rounds must be between 2 and {min(10, remaining_cap)}.\n"
+            "- Keep reason to 1 short sentence."
+        )
+        user = (
+            f"Overall task: {task}\n"
+            f"Current step [{step.id} | {step.profile}]: {step.title}\n"
+            f"Current budget exhausted: {budget}/{self.max_total_rounds} rounds.\n"
+            f"Recent tool calls:\n{recent_txt}"
+        )
+        try:
+            data = _ollama_chat(
+                self.base_url,
+                self.model,
+                [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                fmt=_EXTEND_SCHEMA,
+                num_predict=200,
+                timeout=20.0,
+            )
+            txt = _strip_think(str(((data.get("message") or {}).get("content")) or ""))
+            parsed = json.loads(txt)
+            if not isinstance(parsed, dict):
+                return False, 0, "denied (invalid reflection JSON)"
+            ext = bool(parsed.get("extend"))
+            prog = bool(parsed.get("progress_made"))
+            loop = bool(parsed.get("stuck_in_loop"))
+            reason = str(parsed.get("reason") or "").strip()[:160]
+            if ext and prog and not loop:
+                add = int(parsed.get("add_rounds") or 6)
+                add = max(2, min(10, add, remaining_cap))
+                return True, add, reason or "making forward progress"
+            return False, 0, reason or ("stuck in loop" if loop else "no clear progress")
+        except Exception as exc:
+            return False, 0, f"denied (reflection error: {exc})"
 
     @staticmethod
     def _profile_guidance(profile: ProfileName) -> str:
@@ -1462,8 +1548,14 @@ class NocaStepExecutor:
         last_call_sig = ""
         repeat_streak = 0
         step_obs_ids: list[str] = []
+        recent_sigs: list[str] = []
+        recent_history: list[dict[str, Any]] = []
+        budget = self.max_rounds
+        round_num = 0
+        last_extend_reason = ""
 
-        for _round in range(1, self.max_rounds + 1):
+        while round_num < budget:
+            round_num += 1
             if cancel_fn():
                 return (
                     StepOutcome(step.id, step.profile, "stopped", "Stopped by user.", tool_calls=tool_count, duration_s=time.perf_counter() - t0),
@@ -1492,117 +1584,146 @@ class NocaStepExecutor:
                         "content": "Do not reply with prose. Call a tool now, or call `terminate` with your evidence_ids.",
                     }
                 )
-                continue
+            else:
+                for tc in tcalls:
+                    if cancel_fn():
+                        return (
+                            StepOutcome(step.id, step.profile, "stopped", "Stopped by user.", tool_calls=tool_count, duration_s=time.perf_counter() - t0),
+                            "",
+                        )
+                    fn = tc.get("function") or {}
+                    fname = str(fn.get("name") or "").strip()
+                    fargs = repair_tool_arguments(fn.get("arguments"), schema_by_name.get(fname))
 
-            for tc in tcalls:
-                if cancel_fn():
-                    return (
-                        StepOutcome(step.id, step.profile, "stopped", "Stopped by user.", tool_calls=tool_count, duration_s=time.perf_counter() - t0),
-                        "",
-                    )
-                fn = tc.get("function") or {}
-                fname = str(fn.get("name") or "").strip()
-                fargs = repair_tool_arguments(fn.get("arguments"), schema_by_name.get(fname))
-
-                if fname == "ask_user":
-                    q = str(fargs.get("question") or "Need your input to continue.").strip()
-                    on_log("warn", f"[{step.id}] ask_user: {q}")
-                    return (
-                        StepOutcome(
-                            step.id,
-                            step.profile,
-                            "blocked",
-                            q,
-                            evidence_ids=step_obs_ids[-3:],
-                            tool_calls=tool_count,
-                            duration_s=time.perf_counter() - t0,
-                        ),
-                        q,
-                    )
-
-                if fname == "terminate":
-                    st = str(fargs.get("status") or "completed").strip().lower()
-                    if st not in ("completed", "blocked"):
-                        st = "completed"
-                    ev_ids = [str(x) for x in (fargs.get("evidence_ids") or []) if str(x) in ledger.observations]
-                    if not ev_ids:
-                        ev_ids = step_obs_ids[-3:]
-                    facts = fargs.get("facts") if isinstance(fargs.get("facts"), dict) else {}
-                    return (
-                        StepOutcome(
-                            step_id=step.id,
-                            profile=step.profile,
-                            status=st,  # type: ignore[arg-type]
-                            conclusion=str(fargs.get("conclusion") or step.title)[:300],
-                            state=str(fargs.get("state") or "")[:200],
-                            facts=facts,
-                            evidence_ids=ev_ids,
-                            tool_calls=tool_count,
-                            duration_s=time.perf_counter() - t0,
-                        ),
-                        "",
-                    )
-
-                sig_args = {k: v for k, v in fargs.items() if k != "state_id"}
-                sig = f"{fname}:{json.dumps(sig_args, sort_keys=True, default=str)}"
-                if sig == last_call_sig:
-                    repeat_streak += 1
-                    if repeat_streak >= 2:
-                        on_log("warn", f"[{step.id}] halted duplicate tool loop: {fname}")
+                    if fname == "ask_user":
+                        q = str(fargs.get("question") or "Need your input to continue.").strip()
+                        on_log("warn", f"[{step.id}] ask_user: {q}")
                         return (
                             StepOutcome(
                                 step.id,
                                 step.profile,
-                                "failed",
-                                f"Repeated identical tool call {fname} with no progress.",
+                                "blocked",
+                                q,
                                 evidence_ids=step_obs_ids[-3:],
-                                error="duplicate_tool_loop",
+                                tool_calls=tool_count,
+                                duration_s=time.perf_counter() - t0,
+                            ),
+                            q,
+                        )
+
+                    if fname == "terminate":
+                        st = str(fargs.get("status") or "completed").strip().lower()
+                        if st not in ("completed", "blocked"):
+                            st = "completed"
+                        ev_ids = [str(x) for x in (fargs.get("evidence_ids") or []) if str(x) in ledger.observations]
+                        if not ev_ids:
+                            ev_ids = step_obs_ids[-3:]
+                        facts = fargs.get("facts") if isinstance(fargs.get("facts"), dict) else {}
+                        return (
+                            StepOutcome(
+                                step_id=step.id,
+                                profile=step.profile,
+                                status=st,  # type: ignore[arg-type]
+                                conclusion=str(fargs.get("conclusion") or step.title)[:300],
+                                state=str(fargs.get("state") or "")[:200],
+                                facts=facts,
+                                evidence_ids=ev_ids,
                                 tool_calls=tool_count,
                                 duration_s=time.perf_counter() - t0,
                             ),
                             "",
                         )
-                else:
-                    last_call_sig = sig
-                    repeat_streak = 0
 
-                tool_count += 1
-                brief_args = ", ".join(f"{k}={str(v)[:40]!r}" for k, v in fargs.items() if k != "state_id")
-                on_log("cmd", f"[{step.id}] {fname}({brief_args})")
-                result, jpeg = await self.runtime.execute(step.id, fname, fargs)
-                if result.get("obs_id"):
-                    step_obs_ids.append(str(result["obs_id"]))
+                    sig_args = {k: v for k, v in fargs.items() if k != "state_id"}
+                    sig = f"{fname}:{json.dumps(sig_args, sort_keys=True, default=str)}"
+                    if sig == last_call_sig:
+                        repeat_streak += 1
+                        if repeat_streak >= 2:
+                            on_log("warn", f"[{step.id}] halted duplicate tool loop: {fname}")
+                            return (
+                                StepOutcome(
+                                    step.id,
+                                    step.profile,
+                                    "failed",
+                                    f"Repeated identical tool call {fname} with no progress.",
+                                    evidence_ids=step_obs_ids[-3:],
+                                    error="duplicate_tool_loop",
+                                    tool_calls=tool_count,
+                                    duration_s=time.perf_counter() - t0,
+                                ),
+                                "",
+                            )
+                    else:
+                        last_call_sig = sig
+                        repeat_streak = 0
 
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_name": fname,
-                        "content": json.dumps(result, ensure_ascii=False, default=str)[:4500],
-                    }
+                    tool_count += 1
+                    brief_args = ", ".join(f"{k}={str(v)[:40]!r}" for k, v in fargs.items() if k != "state_id")
+                    on_log("cmd", f"[{step.id}] {fname}({brief_args})")
+                    result, jpeg = await self.runtime.execute(step.id, fname, fargs)
+                    if result.get("obs_id"):
+                        step_obs_ids.append(str(result["obs_id"]))
+                    recent_sigs.append(sig)
+                    recent_history.append(
+                        {
+                            "round": round_num,
+                            "tool": fname,
+                            "args": {k: str(v)[:80] for k, v in sig_args.items()},
+                            "ok": bool(result.get("ok")),
+                            "window": str(result.get("foreground_window") or "")[:80],
+                            "error": str(result.get("error") or "")[:120],
+                        }
+                    )
+
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_name": fname,
+                            "content": json.dumps(result, ensure_ascii=False, default=str)[:4500],
+                        }
+                    )
+                    if jpeg is not None:
+                        for prev in messages[:-2]:
+                            if prev.get("role") == "user" and prev.get("images"):
+                                prev.pop("images", None)
+                        b64 = base64.b64encode(jpeg).decode("ascii")
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"Fresh screenshot for {result.get('state_id') or result.get('new_state_id')} "
+                                    f"(window: {result.get('foreground_window', '')}). Next tool call:"
+                                ),
+                                "images": [b64],
+                            }
+                        )
+                        break
+
+            # Dynamic self-extension: if we hit the current budget and are NOT looping, ask to grant more rounds
+            if round_num >= budget and budget < self.max_total_rounds and not cancel_fn():
+                grant, add_n, reason = await asyncio.to_thread(
+                    self._should_extend, task, step, recent_history, recent_sigs, budget
                 )
-                if jpeg is not None:
-                    for prev in messages[:-2]:
-                        if prev.get("role") == "user" and prev.get("images"):
-                            prev.pop("images", None)
-                    b64 = base64.b64encode(jpeg).decode("ascii")
+                last_extend_reason = reason
+                if grant and add_n > 0:
+                    budget += add_n
+                    on_log("plan", f"[{step.id}] Extended tool budget +{add_n} -> {budget}/{self.max_total_rounds} ({reason})")
                     messages.append(
                         {
                             "role": "user",
-                            "content": (
-                                f"Fresh screenshot for {result.get('state_id') or result.get('new_state_id')} "
-                                f"(window: {result.get('foreground_window', '')}). Next tool call:"
-                            ),
-                            "images": [b64],
+                            "content": f"Budget extended by {add_n} rounds because: {reason}. Continue efficiently and call `terminate` once done.",
                         }
                     )
-                    break
+                else:
+                    on_log("warn", f"[{step.id}] Budget extension {reason}")
 
+        suffix = f" ({last_extend_reason})" if last_extend_reason else ""
         return (
             StepOutcome(
                 step.id,
                 step.profile,
                 "failed",
-                f"Step {step.id} reached max tool rounds ({self.max_rounds}) without calling terminate.",
+                f"Step {step.id} reached tool round budget ({budget}/{self.max_total_rounds}) without calling terminate{suffix}.",
                 evidence_ids=step_obs_ids[-3:],
                 error="max_rounds",
                 tool_calls=tool_count,
