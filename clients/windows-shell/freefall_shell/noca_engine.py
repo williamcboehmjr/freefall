@@ -769,9 +769,20 @@ class NocaToolRuntime:
             # --- terminal_use tools ---
             elif name == "terminal_open_app":
                 app_name = str(args.get("name") or "").strip()
-                ev = await asyncio.to_thread(self.terminal.open_app, 0, app_name)
-                ok = ev.ok
-                payload = {"ok": ev.ok, "summary": ev.summary, **(ev.evidence or {})}
+                file_path = str(args.get("file_path") or "").strip()
+                if file_path:
+                    payload = await asyncio.to_thread(self._open_app_with_file, app_name, file_path)
+                    ok = bool(payload.get("ok"))
+                else:
+                    ev = await asyncio.to_thread(self.terminal.open_app, 0, app_name)
+                    if ev.ok:
+                        await asyncio.sleep(0.5)
+                        fg_wid, fg_title, _ = await asyncio.to_thread(foreground_display)
+                        if ev.evidence is not None and fg_title:
+                            ev.evidence["foreground"] = fg_title
+                            ev.evidence["window_id"] = fg_wid or ev.evidence.get("window_id")
+                    ok = ev.ok
+                    payload = {"ok": ev.ok, "summary": ev.summary, **(ev.evidence or {})}
 
             elif name == "terminal_list_dir":
                 path = str(args.get("path") or "~/Downloads").strip()
@@ -1029,6 +1040,45 @@ class NocaToolRuntime:
         }
 
     @staticmethod
+    def _open_app_with_file(app_name: str, file_path: str) -> dict[str, Any]:
+        blocked = _is_path_blocked(file_path)
+        if blocked:
+            return {"ok": False, "error": f"Denied: {blocked}"}
+        p = Path(file_path).expanduser()
+        if not p.exists():
+            return {"ok": False, "error": f"File not found: {p}"}
+        target = str(p.resolve())
+        try:
+            if sys.platform == "darwin":
+                cmd = ["open", "-a", app_name, target] if app_name else ["open", target]
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=8.0)
+                if res.returncode != 0:
+                    return {"ok": False, "error": (res.stderr or res.stdout or "open failed").strip()}
+            elif sys.platform == "win32":
+                import os
+                from . import win_open
+
+                exe = win_open._find_app_path_exe(win_open._EXE_MAP.get(app_name.lower(), app_name)) if app_name else ""
+                if exe:
+                    subprocess.Popen([exe, target], close_fds=True, creationflags=subprocess_creation_flags())
+                else:
+                    os.startfile(target)  # type: ignore[attr-defined]
+            else:
+                subprocess.Popen(["xdg-open", target])
+            time.sleep(0.5)
+            fg_wid, fg_title, _ = foreground_display()
+            return {
+                "ok": True,
+                "summary": f"Opened {p.name} in {app_name or 'default app'}",
+                "target": app_name,
+                "file_path": target,
+                "window_id": fg_wid,
+                "foreground": fg_title,
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    @staticmethod
     def _stat_file(path: str) -> dict[str, Any]:
         blocked = _is_path_blocked(path)
         if blocked:
@@ -1208,7 +1258,15 @@ def _profile_tools(profile: ProfileName) -> list[dict[str, Any]]:
         ] + _SHARED_TOOLS
     if profile == "terminal_use":
         return [
-            _fn("terminal_open_app", f"Launch or focus a native {os_name} app by name.", {"name": {"type": "string"}}, ["name"]),
+            _fn(
+                "terminal_open_app",
+                f"Launch or focus a native {os_name} app by name, optionally opening a specific file directly in that app (e.g. name='Preview', file_path='~/Downloads/photo.jpg').",
+                {
+                    "name": {"type": "string", "description": "App name to launch or focus."},
+                    "file_path": {"type": "string", "description": "Optional file path to open inside the app."},
+                },
+                ["name"],
+            ),
             _fn("terminal_list_dir", "List files inside a directory.", {"path": {"type": "string"}}, ["path"]),
             _fn("terminal_read_file", "Read a text file safely.", {"path": {"type": "string"}}, ["path"]),
             _fn(
