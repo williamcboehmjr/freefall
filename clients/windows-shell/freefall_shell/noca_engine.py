@@ -168,9 +168,20 @@ def repair_tool_arguments(raw_args: Any, parameters_schema: dict[str, Any] | Non
     for k, v in raw_args.items():
         spec = props.get(k) if isinstance(props, dict) else None
         want = spec.get("type") if isinstance(spec, dict) else None
-        if isinstance(v, str):
+        if isinstance(v, (list, tuple)) and v and want in ("integer", "number"):
+            first = v[0]
+            if isinstance(first, (int, float)) and math.isfinite(float(first)):
+                v = int(round(first)) if want == "integer" else float(first)
+        elif isinstance(v, str):
             s = v.strip()
-            if want in ("array", "object") and s[:1] in ("[", "{"):
+            if want in ("integer", "number") and s.startswith("[") and s.endswith("]"):
+                try:
+                    arr = json.loads(s)
+                    if isinstance(arr, list) and arr and isinstance(arr[0], (int, float)) and math.isfinite(float(arr[0])):
+                        v = int(round(arr[0])) if want == "integer" else float(arr[0])
+                except Exception:
+                    pass
+            elif want in ("array", "object") and s[:1] in ("[", "{"):
                 try:
                     parsed = json.loads(s)
                     if (want == "array" and isinstance(parsed, list)) or (
@@ -704,6 +715,29 @@ class NocaToolRuntime:
                     payload = await asyncio.to_thread(
                         self._http_inspect_page, norm, filter_text, max_links, max_images
                     )
+                    # JS SPA fallback (X.com, Facebook, Reddit, etc.): when raw HTTP returns an empty shell,
+                    # pull the rendered DOM text from the live browser tab.
+                    excerpt_len = len(str(payload.get("text_excerpt") or "").strip())
+                    if (
+                        payload.get("ok")
+                        and excerpt_len < 80
+                        and int(payload.get("link_count") or 0) == 0
+                        and int(payload.get("image_count") or 0) == 0
+                    ):
+                        tab_ev = await asyncio.to_thread(self.browser.read_tab, 0, browser)
+                        tab_data = tab_ev.evidence or {}
+                        live_text = str(tab_data.get("text_excerpt") or "").strip()
+                        if tab_ev.ok and len(live_text) > excerpt_len:
+                            payload["title"] = str(tab_data.get("title") or payload.get("title") or "")[:160]
+                            payload["url"] = str(tab_data.get("url") or payload.get("url") or norm)
+                            payload["text_excerpt"] = live_text[:2500]
+                            payload["source"] = "live_tab_dom"
+                        else:
+                            payload["js_spa_empty"] = True
+                            payload["note"] = (
+                                "Page is a JavaScript SPA returning no static HTML text and Chrome AppleScript JS is empty. "
+                                "Call terminate(status='blocked', ...) so computer_use can read the rendered page visually from screenshots."
+                            )
                     for im in payload.get("images") or []:
                         if isinstance(im, dict) and im.get("url") and im.get("thumb_url"):
                             self._thumb_fallbacks[str(im["url"])] = str(im["thumb_url"])
@@ -1022,6 +1056,8 @@ class NocaToolRuntime:
             return {"ok": False, "error": f"Malformed command: {exc}"}
         if is_win:
             argv = [a.strip('"') for a in argv if a]
+        else:
+            argv = [str(Path(a).expanduser()) if a.startswith("~") else a for a in argv]
         allowed = _safe_terminal_cmds()
         exe_key = (argv[0].lower() if is_win else argv[0]) if argv else ""
         if not argv or exe_key not in allowed:
@@ -1346,6 +1382,9 @@ class NocaPlanner:
             "- Use browser_use for opening known websites (e.g. 'wikipedia for cats' -> https://en.wikipedia.org/wiki/Cat, 'google news' -> https://news.google.com) AND for downloading images/files from web pages.\n"
             "- For downloading an image from a webpage (e.g. Wikipedia), plan a single browser_use step that opens the page, calls browser_inspect_page to get the first real image URL, and calls browser_download_url to save it to ~/Downloads.\n"
             "- For dynamic JS sites where the user asks to visually click a section/article on screen (e.g. Google News tech article), use browser_use to open the URL first, then computer_use to click the target section/article.\n"
+            "- When asked to open a desktop app AND do something inside it (e.g. Spotify, Notes, Finder), ALWAYS start with a terminal_use step calling terminal_open_app first, then a computer_use step to interact with it.\n"
+            "- For a simple 'open <App>' request, plan ONLY one terminal_use step calling terminal_open_app.\n"
+            "- NEVER mention tools from another profile in a step's description (e.g. do NOT tell a computer_use step to call browser_inspect_page or browser_open_url; a computer_use step can only observe screenshots, click, type, press, scroll, wait, and report what it sees).\n"
             "- Give steps sequential IDs 's1', 's2', ... with depends_on referencing prior IDs.\n"
             "- Keep descriptions concise and concrete."
         )
@@ -1413,16 +1452,21 @@ class NocaStepExecutor:
 
     @staticmethod
     def _recent_is_looping(sigs: list[str]) -> str:
-        """Deterministic anti-loop guard: detect repeated single or alternating A/B calls."""
-        if len(sigs) >= 4:
-            tail4 = sigs[-4:]
-            if len(set(tail4)) == 1:
-                return f"repeated identical call ({tail4[-1][:60]})"
-            if tail4[0] == tail4[2] and tail4[1] == tail4[3]:
+        """Deterministic anti-loop guard: detect repeated single or alternating A/B calls.
+
+        Scrolling down a feed multiple times is normal browsing, so `computer_scroll`
+        gets a higher threshold (5 consecutive identical scrolls).
+        """
+        if len(sigs) >= 5 and all(s.startswith("computer_scroll:") for s in sigs[-5:]) and len(set(sigs[-5:])) == 1:
+            return f"repeated identical scroll ({sigs[-1][:60]})"
+        non_scroll = [s for s in sigs[-4:] if not s.startswith("computer_scroll:")]
+        if len(non_scroll) >= 4:
+            if len(set(non_scroll)) == 1:
+                return f"repeated identical call ({non_scroll[-1][:60]})"
+            if non_scroll[0] == non_scroll[2] and non_scroll[1] == non_scroll[3]:
                 return "alternating 2-action loop"
-            # 3 of last 4 identical
-            for s in set(tail4):
-                if tail4.count(s) >= 3:
+            for s in set(non_scroll):
+                if non_scroll.count(s) >= 3:
                     return f"3 of last 4 calls identical ({s[:60]})"
         return ""
 
@@ -1497,15 +1541,19 @@ class NocaStepExecutor:
             return (
                 "Profile: terminal_use.\n"
                 "- Use terminal_open_app, terminal_list_dir, terminal_stat_file, terminal_read_file, or terminal_run_cmd.\n"
+                "- If terminal_open_app returns ok=true, the app is already launched/focused — immediately call terminate(status='completed', ...). Do NOT verify with osascript.\n"
+                "- Never use shell operators (&&, ||, |, ;) in terminal_run_cmd. Run one simple command per call.\n"
+                "- Prefer terminal_list_dir over ls, and terminal_open_app over 'open -a'.\n"
                 "- Verify outputs directly from tool results, then immediately call terminate(status='completed', ...)."
             )
         return (
             "Profile: computer_use.\n"
             "- ALWAYS call computer_observe() first to get a screenshot and state_id.\n"
+            "- Do NOT call computer_observe() again immediately after an action — every action already returns a fresh screenshot and new_state_id.\n"
             "- Pass the latest state_id/new_state_id to computer_click / computer_type / computer_press / computer_scroll.\n"
-            "- Coordinates are on a 0-1000 normalized grid (0,0 top-left; 1000,1000 bottom-right). Do NOT convert to pixels.\n"
+            "- Coordinates are single integers on a 0-1000 normalized grid (e.g. x=409, y=278). Never pass arrays like [409, 1000].\n"
             "- Perform ONE visual action at a time and inspect the returned fresh screenshot before the next action.\n"
-            "- Once the target page/article/result is visibly open on screen (even on a different domain after clicking a link), immediately call terminate(status='completed', ...)."
+            "- Once the target page/article/result or requested information is visible in the attached screenshot, immediately call terminate(status='completed', conclusion='<exact facts seen>', evidence_ids=[...])."
         )
 
     async def run_step(
@@ -1638,7 +1686,8 @@ class NocaStepExecutor:
                     sig = f"{fname}:{json.dumps(sig_args, sort_keys=True, default=str)}"
                     if sig == last_call_sig:
                         repeat_streak += 1
-                        if repeat_streak >= 2:
+                        dup_limit = 5 if fname == "computer_scroll" else 2
+                        if repeat_streak >= dup_limit:
                             on_log("warn", f"[{step.id}] halted duplicate tool loop: {fname}")
                             return (
                                 StepOutcome(
@@ -1674,6 +1723,22 @@ class NocaStepExecutor:
                             "error": str(result.get("error") or "")[:120],
                         }
                     )
+                    mid_loop = self._recent_is_looping(recent_sigs)
+                    if mid_loop:
+                        on_log("warn", f"[{step.id}] halted loop early: {mid_loop}")
+                        return (
+                            StepOutcome(
+                                step.id,
+                                step.profile,
+                                "failed",
+                                f"Halted early: {mid_loop}.",
+                                evidence_ids=step_obs_ids[-3:],
+                                error="loop_detected",
+                                tool_calls=tool_count,
+                                duration_s=time.perf_counter() - t0,
+                            ),
+                            "",
+                        )
 
                     messages.append(
                         {

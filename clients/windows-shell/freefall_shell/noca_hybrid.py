@@ -889,6 +889,8 @@ class TerminalController:
             return StepEvidence(step_id, "terminal", False, f"Malformed command: {exc}", {"cmd": raw})
         if is_win:
             argv = [a.strip('"') for a in argv if a]
+        else:
+            argv = [str(Path(a).expanduser()) if a.startswith("~") else a for a in argv]
         allowed = _safe_commands_for_platform()
         exe_key = (argv[0].lower() if is_win else argv[0]) if argv else ""
         if not argv or exe_key not in allowed:
