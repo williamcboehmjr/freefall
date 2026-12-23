@@ -629,7 +629,7 @@ class NocaToolRuntime:
                 browser = str(args.get("browser") or "Google Chrome")
                 ev = await asyncio.to_thread(self.browser.open_url, 0, url, browser)
                 ok = ev.ok
-                payload = {"ok": ev.ok, "summary": ev.summary, **ev.data}
+                payload = {"ok": ev.ok, "summary": ev.summary, **(ev.evidence or {})}
 
             elif name == "browser_search_web":
                 query = str(args.get("query") or "").strip()
@@ -637,26 +637,26 @@ class NocaToolRuntime:
                 browser = str(args.get("browser") or "Google Chrome")
                 ev = await asyncio.to_thread(self.browser.search_web, 0, query, engine, browser)
                 ok = ev.ok
-                payload = {"ok": ev.ok, "summary": ev.summary, **ev.data}
+                payload = {"ok": ev.ok, "summary": ev.summary, **(ev.evidence or {})}
 
             elif name == "browser_list_tabs":
                 browser = str(args.get("browser") or "Google Chrome")
                 ev = await asyncio.to_thread(self.browser.list_tabs, 0, browser)
                 ok = ev.ok
-                payload = {"ok": ev.ok, "summary": ev.summary, **ev.data}
+                payload = {"ok": ev.ok, "summary": ev.summary, **(ev.evidence or {})}
 
             elif name == "browser_switch_tab":
                 query = str(args.get("query") or "").strip()
                 browser = str(args.get("browser") or "Google Chrome")
                 ev = await asyncio.to_thread(self.browser.switch_tab, 0, query, browser)
                 ok = ev.ok
-                payload = {"ok": ev.ok, "summary": ev.summary, **ev.data}
+                payload = {"ok": ev.ok, "summary": ev.summary, **(ev.evidence or {})}
 
             elif name == "browser_read_tab":
                 browser = str(args.get("browser") or "Google Chrome")
                 ev = await asyncio.to_thread(self.browser.read_tab, 0, browser)
                 ok = ev.ok
-                payload = {"ok": ev.ok, "summary": ev.summary, **ev.data}
+                payload = {"ok": ev.ok, "summary": ev.summary, **(ev.evidence or {})}
 
             elif name == "browser_inspect_page":
                 target_url = str(args.get("url") or "").strip()
@@ -666,7 +666,7 @@ class NocaToolRuntime:
                 max_images = max(1, min(30, int(args.get("max_images") or 12)))
                 if not target_url:
                     tab_ev = await asyncio.to_thread(self.browser.read_tab, 0, browser)
-                    target_url = str((tab_ev.data or {}).get("url") or "").strip()
+                    target_url = str((tab_ev.evidence or {}).get("url") or "").strip()
                 norm = _normalize_url_target(target_url)
                 if not norm:
                     payload = {"ok": False, "error": f"No valid HTTP URL to inspect ({target_url!r})"}
@@ -692,19 +692,19 @@ class NocaToolRuntime:
                 app_name = str(args.get("name") or "").strip()
                 ev = await asyncio.to_thread(self.terminal.open_app, 0, app_name)
                 ok = ev.ok
-                payload = {"ok": ev.ok, "summary": ev.summary, **ev.data}
+                payload = {"ok": ev.ok, "summary": ev.summary, **(ev.evidence or {})}
 
             elif name == "terminal_list_dir":
                 path = str(args.get("path") or "~/Downloads").strip()
                 ev = await asyncio.to_thread(self.terminal.list_dir, 0, path)
                 ok = ev.ok
-                payload = {"ok": ev.ok, "summary": ev.summary, **ev.data}
+                payload = {"ok": ev.ok, "summary": ev.summary, **(ev.evidence or {})}
 
             elif name == "terminal_read_file":
                 path = str(args.get("path") or "").strip()
                 ev = await asyncio.to_thread(self.terminal.read_file, 0, path)
                 ok = ev.ok
-                payload = {"ok": ev.ok, "summary": ev.summary, **ev.data}
+                payload = {"ok": ev.ok, "summary": ev.summary, **(ev.evidence or {})}
 
             elif name == "terminal_stat_file":
                 path = str(args.get("path") or "").strip()
