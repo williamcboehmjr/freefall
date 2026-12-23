@@ -163,6 +163,21 @@ def repair_tool_arguments(raw_args: Any, parameters_schema: dict[str, Any] | Non
             return {}
     if not isinstance(raw_args, dict):
         return {}
+    if isinstance(raw_args, dict):
+        # Unpack `[x, y]` accidentally stuffed into `x` when `y` is missing (seen on qwen3.5:9b)
+        if "x" in raw_args and "y" not in raw_args:
+            xv = raw_args["x"]
+            if isinstance(xv, str) and xv.strip().startswith("[") and xv.strip().endswith("]"):
+                try:
+                    xv = json.loads(xv.strip())
+                except Exception:
+                    xv = None
+            if (
+                isinstance(xv, (list, tuple))
+                and len(xv) == 2
+                and all(isinstance(n, (int, float)) and math.isfinite(float(n)) for n in xv)
+            ):
+                raw_args = {**raw_args, "x": xv[0], "y": xv[1]}
     props = (parameters_schema or {}).get("properties") or {}
     out: dict[str, Any] = {}
     for k, v in raw_args.items():
