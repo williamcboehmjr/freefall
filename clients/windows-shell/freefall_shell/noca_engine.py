@@ -773,16 +773,25 @@ class NocaToolRuntime:
                             and int(payload.get("image_count") or 0) == 0
                         )
                     )
-                    if payload.get("ok") and is_thin_or_stub:
+                    should_try_live_tab = is_thin_or_stub or (not payload.get("ok"))
+                    if should_try_live_tab:
                         tab_ev = await asyncio.to_thread(self.browser.read_tab, 0, browser)
                         tab_data = tab_ev.evidence or {}
                         live_text = str(tab_data.get("text_excerpt") or "").strip()
-                        if tab_ev.ok and len(live_text) > len(excerpt_txt):
+                        live_url = str(tab_data.get("url") or "").strip()
+                        same_host = False
+                        try:
+                            same_host = urllib.parse.urlparse(live_url).netloc.lower().lstrip("www.") == urllib.parse.urlparse(norm).netloc.lower().lstrip("www.")
+                        except Exception:
+                            same_host = False
+                        if tab_ev.ok and live_text and ((payload.get("ok") and len(live_text) > len(excerpt_txt)) or (not payload.get("ok") and same_host)):
+                            payload["ok"] = True
+                            payload.pop("error", None)
                             payload["title"] = str(tab_data.get("title") or payload.get("title") or "")[:160]
-                            payload["url"] = str(tab_data.get("url") or payload.get("url") or norm)
+                            payload["url"] = live_url or str(payload.get("url") or norm)
                             payload["text_excerpt"] = live_text[:2500]
                             payload["source"] = "live_tab_dom"
-                        else:
+                        elif payload.get("ok"):
                             payload["js_spa_empty"] = True
                             payload["note"] = (
                                 "Page is a JavaScript SPA returning no static HTML text and Chrome AppleScript JS is empty. "
@@ -1494,7 +1503,8 @@ class NocaPlanner:
             "- For dynamic JS sites where the user asks to visually click a section/article on screen (e.g. Google News tech article), use browser_use to open the URL first, then computer_use to click the target section/article.\n"
             "- When asked to open a desktop app AND do something inside it (e.g. Spotify, Notes, Finder), ALWAYS start with a terminal_use step calling terminal_open_app first, then a computer_use step to interact with it.\n"
             "- For a simple 'open <App>' request, plan ONLY one terminal_use step calling terminal_open_app.\n"
-            "- If the user asks to find a person/page/post on a site that is already open (e.g. Facebook, X, Reddit, YouTube), search DIRECTLY on that site (e.g. https://www.facebook.com/search/top?q=... or computer_use on the open tab) — do NOT blindly Google it.\n"
+            "- If the user asks to find a person/page/post on a site that is already open (e.g. Facebook, X, Reddit, YouTube), search DIRECTLY on that site (e.g. https://www.facebook.com/search/people/?q=... or https://www.facebook.com/search/top?q=... or computer_use on the open tab) — do NOT blindly Google it.\n"
+            "- NEVER guess a person's profile URL (like facebook.com/first.last.7). Plan step 1 (browser_use) to open the site's people search URL (e.g. https://www.facebook.com/search/people/?q=<Name>), and ALWAYS plan step 2 (computer_use) to visually pick candidates, verify identity (friend status / NO 'Add friend' button, mutual friends, location/context from the task) BEFORE scrolling or acting, and go back to search results to try the next candidate if it doesn't match.\n"
             "- NEVER mention tools from another profile in a step's description (e.g. do NOT tell a computer_use step to call browser_inspect_page or browser_open_url; a computer_use step can only observe screenshots, click, type, press, scroll, wait, and report what it sees).\n"
             "- Give steps sequential IDs 's1', 's2', ... with depends_on referencing prior IDs.\n"
             "- Keep descriptions concise and concrete."
@@ -1681,6 +1691,7 @@ class NocaStepExecutor:
             return (
                 "Profile: browser_use.\n"
                 "- Open known URLs with browser_open_url (never search Google when the direct URL is known).\n"
+                "- For a named person on social media (e.g. Facebook), NEVER guess vanity URLs like /first.last.7 and do NOT rely on Google search. Open the site's direct search URL (e.g. https://www.facebook.com/search/people/?q=<Name>) and terminate so computer_use can visually pick and verify the right person.\n"
                 "- Use browser_inspect_page to read page links and real content image URLs.\n"
                 "- Use browser_download_url to save images/files directly to ~/Downloads.\n"
                 "- Once the step goal is verified by tool observations, immediately call terminate(status='completed', ...)."
@@ -1702,6 +1713,8 @@ class NocaStepExecutor:
             "- Pass the latest state_id/new_state_id to computer_click / computer_type / computer_press / computer_scroll.\n"
             "- Coordinates are single integers on a 0-1000 normalized grid (e.g. x=409, y=278). Never pass arrays like [409, 1000].\n"
             "- Perform ONE visual action at a time and inspect the returned fresh screenshot before the next action.\n"
+            "- IDENTITY GROUNDING: Before scrolling or acting on a named person's profile, verify it matches the task: check friend status (for a friend, confirm NO 'Add friend' button is shown — look for 'Friends'/'Message'/mutual friends), location, bio, and context. If the profile does NOT match (e.g. wrong location or 'Add friend' is visible for a friend), DO NOT scroll their timeline — go back to search results (Back button / Cmd+[) and open the next matching candidate.\n"
+            "- When scrolling a timeline or feed to find a specific post, do at most 3-4 scrolls per profile. If not found, STOP and call terminate(status='blocked', conclusion='Not found on this profile after scrolling ...') instead of repeating identical scrolls.\n"
             "- Once the target page/article/result or requested information is visible in the attached screenshot, immediately call terminate(status='completed', conclusion='<exact facts seen>', evidence_ids=[...])."
         )
 
@@ -1745,6 +1758,8 @@ class NocaStepExecutor:
         last_call_sig = ""
         repeat_streak = 0
         step_details_streak = 0
+        consecutive_scrolls = 0
+        last_scroll_hash = ""
         step_obs_ids: list[str] = []
         recent_sigs: list[str] = []
         recent_history: list[dict[str, Any]] = []
@@ -1892,10 +1907,64 @@ class NocaStepExecutor:
                         last_call_sig = sig
                         repeat_streak = 0
 
+                    if fname == "computer_scroll":
+                        consecutive_scrolls += 1
+                        if consecutive_scrolls == 3:
+                            escalate_think = True
+                            messages.append(
+                                {
+                                    "role": "user",
+                                    "content": (
+                                        "You have scrolled 3 times without acting or finding the target. "
+                                        "Verify this is the RIGHT profile/page (friend status / NO 'Add friend' button, mutual friends, location/context). "
+                                        "If it is the wrong person, go back to search results and try the next candidate. "
+                                        "If it is the right profile and the post still isn't visible, call terminate(status='blocked', conclusion='Not found on this profile after scrolling.')."
+                                    ),
+                                }
+                            )
+                        elif consecutive_scrolls >= 4:
+                            on_log("warn", f"[{step.id}] stopped scrolling after {consecutive_scrolls} scrolls (not found)")
+                            return (
+                                StepOutcome(
+                                    step.id,
+                                    step.profile,
+                                    "blocked",
+                                    "Not found on this profile after scrolling (check identity / try next candidate).",
+                                    evidence_ids=step_obs_ids[-3:],
+                                    error="not_found_after_scrolling",
+                                    tool_calls=tool_count,
+                                    duration_s=time.perf_counter() - t0,
+                                ),
+                                "",
+                            )
+                    else:
+                        consecutive_scrolls = 0
+                        last_scroll_hash = ""
+
                     tool_count += 1
                     brief_args = ", ".join(f"{k}={str(v)[:40]!r}" for k, v in fargs.items() if k != "state_id")
                     on_log("cmd", f"[{step.id}] {fname}({brief_args})")
                     result, jpeg = await self.runtime.execute(step.id, fname, fargs)
+                    if fname == "computer_scroll" and jpeg is not None:
+                        import hashlib
+
+                        cur_hash = hashlib.sha1(jpeg).hexdigest()
+                        if last_scroll_hash and cur_hash == last_scroll_hash:
+                            on_log("warn", f"[{step.id}] scroll produced identical frame — stopping cleanly")
+                            return (
+                                StepOutcome(
+                                    step.id,
+                                    step.profile,
+                                    "blocked",
+                                    "Not found on this profile: page did not change after scrolling (reached bottom or wrong scroll area).",
+                                    evidence_ids=step_obs_ids[-3:],
+                                    error="scroll_no_change",
+                                    tool_calls=tool_count,
+                                    duration_s=time.perf_counter() - t0,
+                                ),
+                                "",
+                            )
+                        last_scroll_hash = cur_hash
                     if not result.get("ok"):
                         escalate_think = True
                     if result.get("obs_id"):
