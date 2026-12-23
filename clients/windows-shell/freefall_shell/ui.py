@@ -801,7 +801,7 @@ class FreefallPanel(QWidget):
         self._dot_btn = QPushButton("")
         self._dot_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._dot_btn.setFixedSize(24, 24)
-        self._dot_btn.setToolTip("Freefall is running — click to peek (Esc×2 to stop)")
+        self._dot_btn.setToolTip("Freefall is active — click to stop (Esc×2)")
         self._dot_btn.clicked.connect(self._on_dot_click)
         self._dot_btn.hide()
         self._vbox.addWidget(self._dot_btn, 0, Qt.AlignmentFlag.AlignCenter)
@@ -1080,8 +1080,7 @@ class FreefallPanel(QWidget):
         self._style_dot_btn()
 
     def _on_dot_click(self) -> None:
-        self._dot_peek = True
-        self._exit_dot_mode(restore_collapsed=False)
+        self.stop_clicked.emit()
 
     def _enter_dot_mode(self) -> None:
         if self._dot_mode:
@@ -1154,12 +1153,16 @@ class FreefallPanel(QWidget):
                 f"border-radius: 8px; padding: 0 9px; font-size: 11px; font-weight: 600; color: #FFFFFF; }}"
                 f"QPushButton:hover {{ background: {_rgba(ac, 0.40)}; }}"
             )
+            if not self._dot_mode:
+                self._enter_dot_mode()
         else:
             self._live_btn.setStyleSheet(
                 "QPushButton { background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.10); "
                 "border-radius: 8px; padding: 0 9px; font-size: 11px; font-weight: 500; color: #C8CEDD; }"
                 "QPushButton:hover { background: rgba(255, 255, 255, 0.12); color: #FFFFFF; }"
             )
+            if self._dot_mode and self._state not in ("thinking", "acting"):
+                self._exit_dot_mode(restore_collapsed=self._pre_dot_collapsed)
 
     def set_pen(self, on: bool) -> None:
         self._pen_on = bool(on)
@@ -1342,19 +1345,13 @@ class FreefallPanel(QWidget):
             f"border-radius: 9px; padding: 2px 8px; font-size: 10px; font-weight: 700; color: {fg};"
         )
         self._style_transport(state)
-        if state in ("thinking", "acting"):
-            if not self._dot_mode and not self._dot_peek:
+        if self._live_on or state in ("listening", "thinking", "acting"):
+            if not self._dot_mode:
                 self._enter_dot_mode()
         else:
-            was_peeking = self._dot_peek
             self._dot_peek = False
             if self._dot_mode:
                 self._exit_dot_mode(restore_collapsed=self._pre_dot_collapsed)
-            elif was_peeking and self._collapsed != self._pre_dot_collapsed:
-                self._collapsed = self._pre_dot_collapsed
-                self._body.setVisible(not self._collapsed)
-                self._collapse_btn.setText("▾" if self._collapsed else "▴")
-                self._refit_height()
 
     def set_token_usage(self, usage: dict) -> None:
         total = int(usage.get("total") or 0)
