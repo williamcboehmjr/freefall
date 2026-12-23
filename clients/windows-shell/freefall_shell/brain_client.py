@@ -56,7 +56,8 @@ class BrainClientBridge(QObject):
         self._clock = SessionClock()
         self._killswitch = KillSwitch()
         self._executor = Executor(make_act_backend(), self._clock, self._killswitch, live=True)
-        self._cap_backend = make_backend("auto")
+        excl = ["ai.freefall.app"] if sys.platform == "darwin" else None
+        self._cap_backend = make_backend("auto", exclude_bundle_ids=excl)
         self._seq = 0
         self._last_frame: Frame | None = None
         self._pending_confirms: dict[str, asyncio.Future] = {}

@@ -14,6 +14,7 @@ from PySide6.QtCore import QObject, QPointF, QRectF, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
 
+from .platform_utils import exclude_window_from_capture
 from .win_open import foreground_window_rect
 
 if sys.platform == "win32":
@@ -117,6 +118,7 @@ class MonitorOverlay(QWidget):
         self.setGeometry(screen_geo)
         self.show()
         self._apply_win32_clickthrough(True)
+        exclude_window_from_capture(self)
 
     def _apply_win32_clickthrough(self, clickthrough: bool) -> None:
         if sys.platform == "win32" and user32 is not None:
@@ -157,6 +159,7 @@ class MonitorOverlay(QWidget):
         self.setWindowFlag(Qt.WindowType.WindowTransparentForInput, not enabled)
         self.show()
         self._apply_win32_clickthrough(not enabled)
+        exclude_window_from_capture(self)
         self.setCursor(Qt.CursorShape.CrossCursor if enabled else Qt.CursorShape.ArrowCursor)
         self.update()
 

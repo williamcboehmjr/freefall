@@ -498,6 +498,8 @@ class LocalComputerAdapter:
         self.live = live
         self._last_frame: Any = None
         self._executor: Any = None
+        self._last_agent_mouse_t: float = 0.0
+        self._cap_backend: Any = None
 
     def _ensure_executor(self) -> Any:
         if self._executor is None:
@@ -516,8 +518,11 @@ class LocalComputerAdapter:
         from freefall.types import Frame
 
         def _grab():
+            if self._cap_backend is None:
+                excl = ["ai.freefall.app"] if sys.platform == "darwin" else None
+                self._cap_backend = make_backend("auto", exclude_bundle_ids=excl)
             disp = pick_display(self.display_idx)
-            img = make_backend("auto").grab(disp, self.max_edge)
+            img = self._cap_backend.grab(disp, self.max_edge)
             buf = io.BytesIO()
             img.save(buf, format="JPEG", quality=self.jpeg_quality)
             jpeg = buf.getvalue()
@@ -546,7 +551,11 @@ class LocalComputerAdapter:
         if not isinstance(cmd, Command):
             return False, f"invalid command: {line}"
         ex = self._ensure_executor()
+        if line.split(" ", 1)[0].lower() in ("click", "double", "move", "drag", "scroll", "rightclick", "middleclick"):
+            self._last_agent_mouse_t = time.monotonic()
         res = await ex.execute(cmd, self._last_frame)
+        if line.split(" ", 1)[0].lower() in ("click", "double", "move", "drag", "scroll", "rightclick", "middleclick"):
+            self._last_agent_mouse_t = time.monotonic()
         if res.error:
             return False, str(res.error)
         return True, "ok"
@@ -1703,6 +1712,41 @@ class NocaOrchestrator:
         runtime = NocaToolRuntime(ledger, computer=self.computer, on_screenshot=on_screenshot)
         executor = NocaStepExecutor(model=self.model, base_url=self.base_url, runtime=runtime, max_rounds=10)
 
+        takeover_flag = {"hit": False}
+        watchdog_stop = asyncio.Event()
+        watchdog_task: asyncio.Task[None] | None = None
+
+        def _is_cancelled() -> bool:
+            return bool(takeover_flag["hit"] or cancel_fn())
+
+        if isinstance(self.computer, LocalComputerAdapter):
+            comp_ref = self.computer
+
+            async def _mouse_takeover_watchdog() -> None:
+                try:
+                    from freefall.capture.displays import cursor_position
+                except Exception:
+                    return
+                start_t = time.monotonic()
+                prev_pos: tuple[float, float] | None = None
+                while not watchdog_stop.is_set() and not _is_cancelled():
+                    await asyncio.sleep(0.1)
+                    try:
+                        pos = cursor_position()
+                    except Exception:
+                        continue
+                    now = time.monotonic()
+                    if prev_pos is not None and (now - start_t) > 0.9:
+                        moved = math.hypot(pos[0] - prev_pos[0], pos[1] - prev_pos[1])
+                        since_agent = now - float(getattr(comp_ref, "_last_agent_mouse_t", 0.0))
+                        if moved > 60.0 and since_agent > 0.55:
+                            takeover_flag["hit"] = True
+                            on_log("warn", f"Paused: user moved mouse ({moved:.0f}px takeover)")
+                            return
+                    prev_pos = pos
+
+            watchdog_task = asyncio.create_task(_mouse_takeover_watchdog())
+
         on_state("thinking")
         all_steps: list[NocaStep] = []
         checklist: list[dict[str, Any]] = []
@@ -1712,93 +1756,105 @@ class NocaOrchestrator:
         question = ""
 
         replan_reason = ""
-        for attempt in range(2):
-            if cancel_fn():
-                final_status, final_summary = "stopped", "Stopped by user."
-                break
-            try:
-                plan_steps = await asyncio.to_thread(
-                    NocaPlanner.plan,
-                    task,
-                    model=self.model,
-                    base_url=self.base_url,
-                    prior_ledger=ledger.render_compact() if attempt > 0 else "",
-                    replan_reason=replan_reason,
-                )
-            except Exception as exc:
-                final_status = "failed"
-                final_summary = f"NOCA planner error ({self.model}): {exc}"
-                on_log("error", final_summary)
-                break
+        try:
+            for attempt in range(2):
+                if _is_cancelled():
+                    final_status = "stopped"
+                    final_summary = "Stopped: user took over mouse." if takeover_flag["hit"] else "Stopped by user."
+                    break
+                try:
+                    plan_steps = await asyncio.to_thread(
+                        NocaPlanner.plan,
+                        task,
+                        model=self.model,
+                        base_url=self.base_url,
+                        prior_ledger=ledger.render_compact() if attempt > 0 else "",
+                        replan_reason=replan_reason,
+                    )
+                except Exception as exc:
+                    final_status = "failed"
+                    final_summary = f"NOCA planner error ({self.model}): {exc}"
+                    on_log("error", final_summary)
+                    break
 
-            if attempt > 0:
+                if attempt > 0:
+                    for s in plan_steps:
+                        s.id = f"r{attempt}_{s.id}"
+                    on_log("plan", f"NOCA replan ({self.model}): " + " | ".join(f"[{s.profile}] {s.title}" for s in plan_steps))
+                else:
+                    on_log("plan", f"NOCA plan ({self.model}): " + " | ".join(f"[{s.profile}] {s.title}" for s in plan_steps))
+
+                start_idx = len(all_steps)
+                all_steps.extend(plan_steps)
                 for s in plan_steps:
-                    s.id = f"r{attempt}_{s.id}"
-                on_log("plan", f"NOCA replan ({self.model}): " + " | ".join(f"[{s.profile}] {s.title}" for s in plan_steps))
-            else:
-                on_log("plan", f"NOCA plan ({self.model}): " + " | ".join(f"[{s.profile}] {s.title}" for s in plan_steps))
-
-            start_idx = len(all_steps)
-            all_steps.extend(plan_steps)
-            for s in plan_steps:
-                checklist.append({"step": f"[{s.profile}] {s.title}", "done": False, "note": ""})
-            on_checklist(list(checklist))
-
-            step_failed_reason = ""
-            for offset, step in enumerate(plan_steps):
-                idx = start_idx + offset
-                if cancel_fn():
-                    final_status, final_summary = "stopped", "Stopped by user."
-                    break
-                on_state("acting")
-                outcome, ask_q = await executor.run_step(
-                    task, step, ledger, cancel_fn=cancel_fn, on_log=on_log
-                )
-                ledger.add_outcome(outcome)
-                checklist[idx] = {
-                    "step": f"[{step.profile}] {step.title}",
-                    "done": outcome.status == "completed",
-                    "note": outcome.conclusion[:80],
-                }
+                    checklist.append({"step": f"[{s.profile}] {s.title}", "done": False, "note": ""})
                 on_checklist(list(checklist))
-                if ask_q:
-                    final_status, final_summary, question = "asked", ask_q, ask_q
-                    break
-                if outcome.status == "stopped":
-                    final_status, final_summary = "stopped", "Stopped by user."
-                    break
-                if outcome.status != "completed":
-                    step_failed_reason = f"Step {step.id} ({step.profile}) {outcome.status}: {outcome.conclusion}"
-                    on_log("warn", step_failed_reason)
-                    break
-                on_log("done", f"[{step.id}] {outcome.conclusion}")
 
-            if final_status in ("stopped", "asked"):
-                break
+                step_failed_reason = ""
+                for offset, step in enumerate(plan_steps):
+                    idx = start_idx + offset
+                    if _is_cancelled():
+                        final_status = "stopped"
+                        final_summary = "Stopped: user took over mouse." if takeover_flag["hit"] else "Stopped by user."
+                        break
+                    on_state("acting")
+                    outcome, ask_q = await executor.run_step(
+                        task, step, ledger, cancel_fn=_is_cancelled, on_log=on_log
+                    )
+                    ledger.add_outcome(outcome)
+                    checklist[idx] = {
+                        "step": f"[{step.profile}] {step.title}",
+                        "done": outcome.status == "completed",
+                        "note": outcome.conclusion[:80],
+                    }
+                    on_checklist(list(checklist))
+                    if ask_q:
+                        final_status, final_summary, question = "asked", ask_q, ask_q
+                        break
+                    if outcome.status == "stopped":
+                        final_status = "stopped"
+                        final_summary = "Stopped: user took over mouse." if takeover_flag["hit"] else "Stopped by user."
+                        break
+                    if outcome.status != "completed":
+                        step_failed_reason = f"Step {step.id} ({step.profile}) {outcome.status}: {outcome.conclusion}"
+                        on_log("warn", step_failed_reason)
+                        break
+                    on_log("done", f"[{step.id}] {outcome.conclusion}")
 
-            if step_failed_reason:
-                replan_reason = step_failed_reason
-                continue
+                if final_status in ("stopped", "asked"):
+                    break
 
-            on_state("thinking")
-            assessment = await asyncio.to_thread(
-                NocaAssessor.assess, task, ledger, model=self.model, base_url=self.base_url
-            )
-            if assessment.get("verdict") == "succeeded":
-                final_status = "succeeded"
-                final_summary = assessment.get("summary") or (
-                    ledger.outcomes[-1].conclusion if ledger.outcomes else "Completed."
+                if step_failed_reason:
+                    replan_reason = step_failed_reason
+                    continue
+
+                on_state("thinking")
+                assessment = await asyncio.to_thread(
+                    NocaAssessor.assess, task, ledger, model=self.model, base_url=self.base_url
                 )
-                on_log("done", f"Assessor verified: {final_summary}")
-                break
+                if assessment.get("verdict") == "succeeded":
+                    final_status = "succeeded"
+                    final_summary = assessment.get("summary") or (
+                        ledger.outcomes[-1].conclusion if ledger.outcomes else "Completed."
+                    )
+                    on_log("done", f"Assessor verified: {final_summary}")
+                    break
 
-            missing = assessment.get("missing") or []
-            replan_reason = assessment.get("summary") or ("; ".join(missing) if missing else "Assessor rejected completion.")
-            on_log("warn", f"Assessor: incomplete ({replan_reason})")
-            if attempt == 1:
-                final_status = "failed"
-                final_summary = replan_reason
-                break
+                missing = assessment.get("missing") or []
+                replan_reason = assessment.get("summary") or ("; ".join(missing) if missing else "Assessor rejected completion.")
+                on_log("warn", f"Assessor: incomplete ({replan_reason})")
+                if attempt == 1:
+                    final_status = "failed"
+                    final_summary = replan_reason
+                    break
+        finally:
+            watchdog_stop.set()
+            if watchdog_task is not None:
+                watchdog_task.cancel()
+                try:
+                    await watchdog_task
+                except (asyncio.CancelledError, Exception):
+                    pass
 
         if final_status == "failed" and not final_summary:
             final_summary = replan_reason or (ledger.outcomes[-1].conclusion if ledger.outcomes else "Task did not complete.")

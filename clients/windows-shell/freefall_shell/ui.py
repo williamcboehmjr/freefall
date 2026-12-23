@@ -58,6 +58,7 @@ from PySide6.QtWidgets import (
 from freefall.capture.displays import list_displays
 
 from .memory import AGENT_DIR, compact_memory, get_memory_stats, refresh_environment
+from .platform_utils import exclude_window_from_capture
 from .settings import KOKORO_VOICES, AppSettings, get_ollama_base_url, list_audio_devices, list_ollama_models
 from .win_open import choose_callout_anchor, foreground_window_rect
 
@@ -447,7 +448,8 @@ def _apply_macos_popup_level(widget: QWidget) -> None:
 
 
 def _apply_macos_floating(widget: QWidget) -> None:
-    """Keep a Qt tool window floating above all other apps on macOS even when unfocused."""
+    """Keep a Qt tool window floating above all apps and excluded from OS screen captures."""
+    exclude_window_from_capture(widget)
     if sys.platform != "darwin":
         return
     try:

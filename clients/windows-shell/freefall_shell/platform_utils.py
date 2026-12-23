@@ -82,6 +82,38 @@ def kill_process_tree(proc: subprocess.Popen[Any]) -> None:
         pass
 
 
+def exclude_window_from_capture(widget: Any) -> bool:
+    """Hide a floating Qt window/overlay from OS screen captures (Windows 10+ & macOS)."""
+    if widget is None:
+        return False
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            hwnd = int(widget.winId())
+            user32 = ctypes.windll.user32
+            # WDA_EXCLUDEFROMCAPTURE (0x11, Win10 2004+); fallback to WDA_MONITOR (0x01)
+            ok = bool(user32.SetWindowDisplayAffinity(hwnd, 0x00000011))
+            if not ok:
+                ok = bool(user32.SetWindowDisplayAffinity(hwnd, 0x00000001))
+            return ok
+        except Exception:
+            return False
+    if sys.platform == "darwin":
+        try:
+            import objc
+
+            view = objc.objc_object(c_void_p=int(widget.winId()))
+            ns_win = view.window() if view is not None else None
+            if ns_win is not None:
+                # NSWindowSharingNone == 0
+                ns_win.setSharingType_(0)
+                return True
+        except Exception:
+            return False
+    return False
+
+
 def check_macos_input_permission(prompt: bool = False) -> bool:
     """Return True if macOS Accessibility & PostEvent access are granted (always True off macOS)."""
     if sys.platform != "darwin":

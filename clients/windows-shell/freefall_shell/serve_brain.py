@@ -370,7 +370,38 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--provider", default="")
     p.add_argument("--config", default=str(FREEFALL_TOML_PATH) if FREEFALL_TOML_PATH.is_file() else "")
     p.add_argument("--runs-dir", default=str(RUNS_DIR))
+    p.add_argument(
+        "--print-mcp-config",
+        action="store_true",
+        help="Print ready-to-paste MCP client JSON snippets (never prints real tokens) and exit.",
+    )
     args = p.parse_args(argv)
+
+    if args.print_mcp_config:
+        import json
+        import socket
+
+        host = socket.gethostname()
+        snippet = {
+            "stdio_local": {
+                "mcpServers": {
+                    "freefall": {
+                        "command": sys.executable,
+                        "args": ["-m", "freefall.mcp", "--brain", f"ws://{args.host}:{args.port}/v1/session"],
+                    }
+                }
+            },
+            "http_tailscale": {
+                "mcpServers": {
+                    "freefall": {
+                        "url": f"https://{host}:8766/mcp",
+                        "headers": {"Authorization": "Bearer <YOUR_MCP_TOKEN>"},
+                    }
+                }
+            },
+        }
+        print(json.dumps(snippet, indent=2))
+        return 0
 
     cfg = load_config(Path(args.config)) if args.config else Config()
     saved_provider = (getattr(load_settings(), "provider", "") or "").strip()
