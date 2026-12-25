@@ -5,6 +5,9 @@
 .PARAMETER PullModel
   Pull qwen3.5:9b via Ollama if it is not already present locally.
 
+.PARAMETER SetupSenseNova
+  Clone, patch, build (CUDA), and download SenseNova-Decision-4B Q4 GGUF weights into ~/.freefall.
+
 .PARAMETER BuildExe
   Install PyInstaller into the venv and build dist\Freefall\Freefall.exe.
 
@@ -17,6 +20,7 @@
 [CmdletBinding()]
 param(
     [switch]$PullModel,
+    [switch]$SetupSenseNova,
     [switch]$BuildExe,
     [switch]$SkipShortcuts,
     [string]$OllamaUrl = "http://127.0.0.1:11434"
@@ -107,6 +111,9 @@ mods = [
     'freefall_shell.uia',
     'freefall_shell.noca_hybrid',
     'freefall_shell.noca_engine',
+    'freefall_shell.version',
+    'freefall_shell.sensenova_client',
+    'freefall_shell.updater',
     'freefall_shell.ui',
     'freefall_shell.brain_client',
     'freefall_shell.demo_learner',
@@ -151,6 +158,74 @@ if (-not $HasQwen9b -and $PullModel) {
     }
 }
 
+# 4b. Optional SenseNova-Decision-4B setup (CUDA llama.cpp worker + Q4 GGUF weights)
+if ($SetupSenseNova) {
+    $SnHome = Join-Path $env:USERPROFILE ".freefall"
+    $SnRepo = Join-Path $SnHome "sensenova-decision"
+    $SnWeights = Join-Path $SnHome "models\sensenova-decision-4b-q4"
+    $HfBase = "https://huggingface.co/sensenova/SenseNova-Decision-4B-GGUF-Q4/resolve/main"
+    New-Item -ItemType Directory -Force -Path $SnHome, $SnWeights | Out-Null
+    if (-not (Test-Path (Join-Path $SnRepo ".git"))) {
+        Write-Host "==> Cloning OpenSenseNova/SenseNova-Decision into $SnRepo" -ForegroundColor Cyan
+        git clone --depth 1 https://github.com/OpenSenseNova/SenseNova-Decision.git $SnRepo
+        if ($LASTEXITCODE -ne 0) { throw "Failed to clone SenseNova-Decision." }
+    }
+    $CppPath = Join-Path $SnRepo "src\llama.cpp\tools\server\sensenova-decision-infer.cpp"
+    $PatchPy = @"
+from pathlib import Path
+p = Path(r'$CppPath')
+txt = p.read_text(encoding='utf-8')
+old = '''    if (argc != 2 && argc != 3) {
+        print_usage(std::cerr);
+        return 2;
+    }
+    const bool worker = argc == 3 && std::string(argv[2]) == "--worker";
+    const char * vision_path = argc == 3 && !worker ? argv[2] : argv[1];'''
+new = '''    if (argc < 2 || argc > 4) {
+        print_usage(std::cerr);
+        return 2;
+    }
+    const bool worker = (argc == 3 && std::string(argv[2]) == "--worker") ||
+                        (argc == 4 && std::string(argv[3]) == "--worker");
+    if (argc == 4 && !worker) {
+        print_usage(std::cerr);
+        return 2;
+    }
+    const char * vision_path = (argc == 4 || (argc == 3 && !worker)) ? argv[2] : argv[1];'''
+if old in txt:
+    p.write_text(txt.replace(old, new, 1), encoding='utf-8')
+    print('Patched two-file --worker mode')
+"@
+    & $VenvPy -c $PatchPy
+    $VsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+    $VsPath = if (Test-Path $VsWhere) { & $VsWhere -latest -products * -property installationPath } else { "" }
+    $VcVars = if ($VsPath) { Join-Path $VsPath "VC\Auxiliary\Build\vcvars64.bat" } else { "" }
+    if (-not (Test-Path $VcVars)) { throw "VS 2022 C++ Build Tools (vcvars64.bat) not found." }
+    $CudaPath = if ($env:CUDA_PATH) { $env:CUDA_PATH } else { "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6" }
+    $VsCmake = Join-Path $VsPath "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin"
+    $VsNinja = Join-Path $VsPath "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
+    $Cc = (nvidia-smi --query-gpu=compute_cap --format=csv,noheader | Select-Object -First 1).Trim().Replace(".", "")
+    $TmpBat = Join-Path $env:TEMP "build_sensenova_cuda.bat"
+    @"
+call "$VcVars"
+if errorlevel 1 exit /b 1
+set "CUDA_PATH=$CudaPath"
+set "PATH=$VsCmake;$VsNinja;%CUDA_PATH%\bin;%PATH%"
+cd /d "$SnRepo"
+cmake -S . -B build\windows -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=$Cc
+if errorlevel 1 exit /b 1
+cmake --build build\windows --config Release --target sensenova-decision-infer --parallel 8
+"@ | Set-Content -Path $TmpBat -Encoding ASCII
+    Write-Host "==> Building sensenova-decision-infer.exe (CUDA sm_$Cc)" -ForegroundColor Cyan
+    cmd.exe /c $TmpBat
+    if ($LASTEXITCODE -ne 0) { throw "SenseNova CUDA build failed." }
+    Write-Host "==> Downloading SenseNova-Decision-4B Q4 GGUF + F16 mmproj" -ForegroundColor Cyan
+    curl.exe -L --fail -C - -o (Join-Path $SnWeights "SHA256SUMS") "$HfBase/SHA256SUMS"
+    curl.exe -L --fail -C - -o (Join-Path $SnWeights "mmproj-SenseNova-Decision-4B-F16.gguf") "$HfBase/mmproj-SenseNova-Decision-4B-F16.gguf"
+    curl.exe -L --fail -C - -o (Join-Path $SnWeights "SenseNova-Decision-4B-Q4_K_M.gguf") "$HfBase/SenseNova-Decision-4B-Q4_K_M.gguf"
+    if ($LASTEXITCODE -ne 0) { throw "SenseNova weight download failed." }
+}
+
 # 5. Optional PyInstaller standalone exe
 $ExePath = Join-Path $ShellDir "dist\Freefall\Freefall.exe"
 if ($BuildExe) {
@@ -170,7 +245,6 @@ if ($BuildExe) {
             "--paths", $ShellDir,
             "--paths", (Join-Path $RepoRoot "src"),
             "--add-data", "freefall_shell\assets;freefall_shell\assets",
-            "--add-data", "freefall_shell\settings.json;freefall_shell",
             "--hidden-import", "freefall_shell.app",
             "--hidden-import", "freefall_shell.brain_client",
             "--hidden-import", "freefall_shell.demo_learner",
@@ -188,12 +262,15 @@ if ($BuildExe) {
             "--hidden-import", "freefall_shell.platform_utils",
             "--hidden-import", "freefall_shell.run_watcher",
             "--hidden-import", "freefall_shell.runner",
+            "--hidden-import", "freefall_shell.sensenova_client",
             "--hidden-import", "freefall_shell.serve_brain",
             "--hidden-import", "freefall_shell.settings",
             "--hidden-import", "freefall_shell.smart_brain",
             "--hidden-import", "freefall_shell.ui",
             "--hidden-import", "freefall_shell.uia",
+            "--hidden-import", "freefall_shell.updater",
             "--hidden-import", "freefall_shell.verifier",
+            "--hidden-import", "freefall_shell.version",
             "--hidden-import", "freefall_shell.voice",
             "--hidden-import", "freefall_shell.win_open",
             "--hidden-import", "comtypes",

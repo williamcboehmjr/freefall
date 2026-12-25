@@ -109,9 +109,14 @@ class AppSettings:
 
     # Models
     provider: str = "ollama:qwen3.5:9b"
-    live_model: str = "gemini-4-live"
-    grounder: str = "ollama:qwen3.5:9b"
+    live_model: str = "gemini-live-1"
+    grounder: str = "sensenova:decision-4b"
     ollama_base_url: str = "http://127.0.0.1:11434"
+    sensenova_enabled: bool = True
+    sensenova_url: str = ""
+    sensenova_bin: str = ""
+    sensenova_model: str = ""
+    sensenova_mmproj: str = ""
     max_turns: int = 20
     max_tokens: int = 2048
     max_seconds: float = 300.0
@@ -125,7 +130,7 @@ class AppSettings:
     change_threshold: float = 1.5
 
     # Voice & Audio
-    voice_backend: str = "local-whisper"  # local-whisper | gemini-live
+    voice_backend: str = "gemini-live"  # gemini-live | local-whisper
     stt_model: str = "large-v3-turbo"  # large-v3-turbo | distil-large-v3 | base.en
     local_chat_enabled: bool = True
     local_tts_voice: str = "af_heart"
@@ -150,6 +155,10 @@ class AppSettings:
     show_click_trail: bool = True
     accent_color: str = "#6366F1"
     draw_duration_s: float = 6.5
+
+    # Updates
+    auto_check_updates: bool = True
+    update_repo: str = "williamcboehmjr/freefall"
 
 
 def load_settings() -> AppSettings:

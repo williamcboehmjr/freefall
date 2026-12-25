@@ -46,6 +46,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMenu,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSpinBox,
@@ -59,7 +60,10 @@ from freefall.capture.displays import list_displays
 
 from .memory import AGENT_DIR, compact_memory, get_memory_stats, refresh_environment
 from .platform_utils import exclude_window_from_capture
+from .sensenova_client import get_sensenova_client
 from .settings import KOKORO_VOICES, AppSettings, get_ollama_base_url, list_audio_devices, list_ollama_models
+from .updater import UpdateInfo, UpdaterWorker
+from .version import GITHUB_REPO, __version__
 from .win_open import choose_callout_anchor, foreground_window_rect
 
 ACCENT_PRESETS = (
@@ -2194,7 +2198,7 @@ class SettingsDialog(QDialog):
 
         self._nav = QListWidget()
         self._nav.setFixedWidth(154)
-        for name in ("General", "Models", "Capture", "Voice & Audio", "Safety & Overlay", "Agent Memory"):
+        for name in ("General", "Models", "Capture", "Voice & Audio", "Safety & Overlay", "Agent Memory", "Updates"):
             self._nav.addItem(QListWidgetItem(name))
 
         self._stack = QStackedWidget()
@@ -2369,15 +2373,38 @@ class SettingsDialog(QDialog):
         self._live_model = QComboBox()
         self._live_model.setEditable(True)
         self._live_model.setMinimumWidth(260)
-        for lm in ("gemini-4-live", "gemini-3.8-live"):
+        for lm in ("gemini-live-1", "gemini-4-live", "gemini-live-duplex-1"):
             self._live_model.addItem(lm)
-        self._live_model.setCurrentText(s.live_model)
+        self._live_model.setCurrentText(s.live_model or "gemini-live-1")
         f_mod.addRow("Live model (Gemini Live only)", self._live_model)
 
         self._grounder = QComboBox()
         self._grounder.setEditable(True)
         self._grounder.setMinimumWidth(260)
         f_mod.addRow("Click grounder", self._grounder)
+
+        self._sensenova_enabled = QCheckBox("Use SenseNova-Decision-4B (local llama.cpp clicker && judge)")
+        self._sensenova_enabled.setChecked(bool(getattr(s, "sensenova_enabled", True)))
+        f_mod.addRow("", self._sensenova_enabled)
+
+        self._sensenova_url = QLineEdit(str(getattr(s, "sensenova_url", "") or ""))
+        self._sensenova_url.setMinimumWidth(260)
+        self._sensenova_url.setPlaceholderText("Optional LAN HTTP URL (leave blank for local worker)")
+        f_mod.addRow("SenseNova URL", self._sensenova_url)
+
+        self._sensenova_status = QLabel("")
+        self._sensenova_status.setWordWrap(True)
+        sn_st = get_sensenova_client(s).status()
+        if sn_st["mode"] == "local-worker":
+            self._sensenova_status.setText("SenseNova-Decision-4B ready (local llama.cpp worker)")
+            self._sensenova_status.setStyleSheet("font-size: 11px; font-weight: 600; color: #34D399;")
+        elif sn_st["mode"] == "http":
+            self._sensenova_status.setText(f"SenseNova-Decision-4B via HTTP ({sn_st['url']})")
+            self._sensenova_status.setStyleSheet("font-size: 11px; font-weight: 600; color: #34D399;")
+        else:
+            self._sensenova_status.setText("SenseNova not installed yet (run setup_sensenova.sh / -SetupSenseNova)")
+            self._sensenova_status.setStyleSheet("font-size: 11px; font-weight: 600; color: #F59E0B;")
+        f_mod.addRow("", self._sensenova_status)
 
         self._ollama_url = QLineEdit(getattr(s, "ollama_base_url", "") or "http://127.0.0.1:11434")
         self._ollama_url.setMinimumWidth(260)
@@ -2485,9 +2512,9 @@ class SettingsDialog(QDialog):
         v_aud.insertWidget(5, self._pause_idle_frames)
 
         self._voice_backend = QComboBox()
+        self._voice_backend.addItem("Gemini Live 1 (Voice + talkback)", "gemini-live")
         self._voice_backend.addItem("Local Whisper (Fast, no talkback)", "local-whisper")
-        self._voice_backend.addItem("Gemini Live (Voice + talkback)", "gemini-live")
-        self._voice_backend.setCurrentIndex(max(0, self._voice_backend.findData(getattr(s, "voice_backend", "local-whisper"))))
+        self._voice_backend.setCurrentIndex(max(0, self._voice_backend.findData(getattr(s, "voice_backend", "gemini-live"))))
         f_aud.addRow("Voice listener", self._voice_backend)
 
         self._stt_model = QComboBox()
@@ -2676,6 +2703,139 @@ class SettingsDialog(QDialog):
         _refresh_mem_ui()
         self._stack.addWidget(p_mem)
 
+        # 7. Updates (LocalGravity-style)
+        p_upd, f_upd, v_upd = self._page_shell(
+            "Updates",
+            "Check GitHub Releases (or git upstream) and install updates directly from Freefall.",
+        )
+        self._ver_badge = QLabel(f"v{__version__}")
+        self._ver_badge.setStyleSheet(
+            "font-size: 12px; font-weight: 700; color: #E2E5EF; "
+            "background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.12); "
+            "border-radius: 7px; padding: 3px 10px;"
+        )
+        f_upd.addRow("Installed version", self._ver_badge)
+
+        self._update_repo = QLineEdit(str(getattr(s, "update_repo", GITHUB_REPO) or GITHUB_REPO))
+        self._update_repo.setPlaceholderText(GITHUB_REPO)
+        f_upd.addRow("GitHub repository", self._update_repo)
+
+        self._auto_updates = QCheckBox("Automatically check for updates on startup")
+        self._auto_updates.setChecked(bool(getattr(s, "auto_check_updates", True)))
+        v_upd.insertWidget(2, self._auto_updates)
+
+        upd_btn_row = QHBoxLayout()
+        upd_btn_row.setSpacing(8)
+        self._btn_check_upd = QPushButton("Check for Updates")
+        self._btn_check_upd.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_check_upd.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,0.07); border: 1px solid rgba(255,255,255,0.14); "
+            "border-radius: 8px; padding: 7px 14px; font-size: 12px; color: #E8EBF5; }"
+            "QPushButton:hover { background: rgba(255,255,255,0.13); }"
+        )
+        self._btn_install_upd = QPushButton("Download && Install")
+        self._btn_install_upd.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_install_upd.setEnabled(False)
+        self._btn_install_upd.setStyleSheet(
+            "QPushButton { background: #6366F1; border: none; border-radius: 8px; "
+            "padding: 7px 14px; font-size: 12px; font-weight: 600; color: #FFFFFF; }"
+            "QPushButton:disabled { background: rgba(255,255,255,0.06); color: #6E768C; }"
+            "QPushButton:hover:!disabled { background: #4F46E5; }"
+        )
+        upd_btn_row.addWidget(self._btn_check_upd)
+        upd_btn_row.addWidget(self._btn_install_upd)
+        upd_btn_row.addStretch(1)
+        upd_btn_wrap = QWidget()
+        upd_btn_wrap.setLayout(upd_btn_row)
+        v_upd.insertWidget(4, upd_btn_wrap)
+
+        self._upd_progress = QProgressBar()
+        self._upd_progress.setRange(0, 100)
+        self._upd_progress.setValue(0)
+        self._upd_progress.setTextVisible(True)
+        self._upd_progress.hide()
+        v_upd.insertWidget(5, self._upd_progress)
+
+        self._upd_status = QLabel("Up to date — click Check for Updates to query GitHub Releases.")
+        self._upd_status.setWordWrap(True)
+        self._upd_status.setStyleSheet("font-size: 11.5px; color: #9BA3B8;")
+        v_upd.insertWidget(6, self._upd_status)
+
+        self._upd_notes = QPlainTextEdit()
+        self._upd_notes.setReadOnly(True)
+        self._upd_notes.setPlaceholderText("Release notes will appear here when an update is available.")
+        self._upd_notes.setMaximumHeight(140)
+        self._upd_notes.setStyleSheet(
+            "QPlainTextEdit { background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.08); "
+            "border-radius: 9px; padding: 8px; font-size: 11px; color: #C8CEDD; }"
+        )
+        v_upd.insertWidget(7, self._upd_notes)
+
+        self._pending_update: UpdateInfo | None = None
+        self._upd_worker = UpdaterWorker(self)
+
+        def _on_check_done(info: UpdateInfo) -> None:
+            self._btn_check_upd.setEnabled(True)
+            if info.available:
+                self._pending_update = info
+                self._btn_install_upd.setEnabled(True)
+                self._upd_status.setText(f"Update available: {info.latest_version} ({info.install_mode})")
+                self._upd_status.setStyleSheet("font-size: 11.5px; font-weight: 600; color: #34D399;")
+                self._upd_notes.setPlainText(info.notes or "No release notes provided.")
+            elif info.error:
+                self._pending_update = None
+                self._btn_install_upd.setEnabled(False)
+                self._upd_status.setText(f"Update check failed: {info.error}")
+                self._upd_status.setStyleSheet("font-size: 11.5px; color: #F59E0B;")
+            else:
+                self._pending_update = None
+                self._btn_install_upd.setEnabled(False)
+                self._upd_status.setText(f"You're on the latest version (v{__version__}).")
+                self._upd_status.setStyleSheet("font-size: 11.5px; color: #34D399;")
+
+        def _on_upd_progress(done: int, total: int, msg: str) -> None:
+            self._upd_progress.show()
+            if total > 0:
+                self._upd_progress.setRange(0, 100)
+                self._upd_progress.setValue(min(100, int(done * 100 / total)))
+            else:
+                self._upd_progress.setRange(0, 0)
+            self._upd_status.setText(msg)
+
+        def _on_install_done(ok: bool, msg: str) -> None:
+            self._upd_progress.setRange(0, 100)
+            self._upd_progress.setValue(100 if ok else 0)
+            self._btn_check_upd.setEnabled(True)
+            self._btn_install_upd.setEnabled(not ok and self._pending_update is not None)
+            self._upd_status.setText(msg)
+            self._upd_status.setStyleSheet(
+                "font-size: 11.5px; font-weight: 600; color: #34D399;"
+                if ok
+                else "font-size: 11.5px; color: #F87171;"
+            )
+
+        def _start_check() -> None:
+            self._btn_check_upd.setEnabled(False)
+            self._btn_install_upd.setEnabled(False)
+            self._upd_status.setText("Checking GitHub Releases…")
+            self._upd_status.setStyleSheet("font-size: 11.5px; color: #9BA3B8;")
+            self._upd_worker.check_async(self._update_repo.text().strip() or GITHUB_REPO)
+
+        def _start_install() -> None:
+            if self._pending_update is None:
+                return
+            self._btn_check_upd.setEnabled(False)
+            self._btn_install_upd.setEnabled(False)
+            self._upd_progress.show()
+            self._upd_worker.install_async(self._pending_update)
+
+        self._upd_worker.check_done.connect(_on_check_done)
+        self._upd_worker.progress.connect(_on_upd_progress)
+        self._upd_worker.install_done.connect(_on_install_done)
+        self._btn_check_upd.clicked.connect(_start_check)
+        self._btn_install_upd.clicked.connect(_start_install)
+        self._stack.addWidget(p_upd)
+
     def _populate_model_combos(self, selected_provider: str, selected_grounder: str) -> None:
         ollama_url = self._ollama_url.text().strip() or None
         if hasattr(self, "_refresh_ollama_btn"):
@@ -2696,6 +2856,7 @@ class SettingsDialog(QDialog):
             *local,
         ]
         grounder_items = [
+            "sensenova:decision-4b",
             "opencode:active",
             "gemini:gemini-3.5-flash-lite",
             "gemini-computer-use:gemini-3.5-flash-lite",
@@ -2744,6 +2905,10 @@ class SettingsDialog(QDialog):
         self._live_model.setCurrentText(d.live_model)
         self._grounder.setCurrentText(d.grounder)
         self._ollama_url.setText(d.ollama_base_url)
+        self._sensenova_enabled.setChecked(d.sensenova_enabled)
+        self._sensenova_url.setText(d.sensenova_url)
+        self._auto_updates.setChecked(d.auto_check_updates)
+        self._update_repo.setText(d.update_repo)
         self._max_turns.setValue(d.max_turns)
         self._max_tokens.setValue(d.max_tokens)
         self._max_seconds.setValue(int(d.max_seconds))
@@ -2795,10 +2960,15 @@ class SettingsDialog(QDialog):
             instant_commands=self._instant_cmds.isChecked(),
             hybrid_mode=self._hybrid_mode.isChecked(),
             start_on_login=self._start_login.isChecked(),
-            provider=self._model.currentText().strip() or "gemini:gemini-4-hydrogen",
-            live_model=self._live_model.currentText().strip() or "gemini-4-live",
-            grounder=self._grounder.currentText().strip() or "gemini:gemini-3.5-flash-lite",
+            provider=self._model.currentText().strip() or "ollama:qwen3.5:9b",
+            live_model=self._live_model.currentText().strip() or "gemini-live-1",
+            grounder=self._grounder.currentText().strip() or "sensenova:decision-4b",
             ollama_base_url=get_ollama_base_url(self._ollama_url.text().strip() or None),
+            sensenova_enabled=self._sensenova_enabled.isChecked(),
+            sensenova_url=self._sensenova_url.text().strip(),
+            sensenova_bin=str(getattr(self._settings, "sensenova_bin", "") or ""),
+            sensenova_model=str(getattr(self._settings, "sensenova_model", "") or ""),
+            sensenova_mmproj=str(getattr(self._settings, "sensenova_mmproj", "") or ""),
             max_turns=int(self._max_turns.value()),
             max_tokens=int(self._max_tokens.value()),
             max_seconds=float(self._max_seconds.value()),
@@ -2808,7 +2978,7 @@ class SettingsDialog(QDialog):
             fps=float(self._fps.value()),
             jpeg_quality=int(self._jpeg_q.value()),
             change_threshold=float(self._change_thr.value()),
-            voice_backend=str(self._voice_backend.currentData() or "local-whisper"),
+            voice_backend=str(self._voice_backend.currentData() or "gemini-live"),
             stt_model=self._stt_model.currentText().strip() or "large-v3-turbo",
             local_chat_enabled=self._local_chat.isChecked(),
             local_tts_voice=self._tts_voice.currentText().strip() or "af_heart",
@@ -2831,6 +3001,8 @@ class SettingsDialog(QDialog):
             show_click_trail=self._click_trail.isChecked(),
             accent_color=str(self._accent_box.currentData() or "#6366F1"),
             draw_duration_s=float(self._draw_dur.value()),
+            auto_check_updates=self._auto_updates.isChecked(),
+            update_repo=self._update_repo.text().strip() or GITHUB_REPO,
         )
 
 

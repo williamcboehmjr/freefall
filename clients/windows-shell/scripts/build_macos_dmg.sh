@@ -9,8 +9,13 @@ REPO_ROOT="$(cd "$SHELL_DIR/../.." && pwd)"
 VENV_PY="$REPO_ROOT/.venv/bin/python"
 
 [ "$(uname -s)" = "Darwin" ] || { echo "error: macOS only" >&2; exit 1; }
-[ -x "$VENV_PY" ] || { echo "error: missing $VENV_PY" >&2; exit 1; }
 command -v uv >/dev/null 2>&1 || { echo "error: uv is required" >&2; exit 1; }
+if [ ! -x "$VENV_PY" ]; then
+  echo "==> Creating virtual environment at $REPO_ROOT/.venv"
+  uv venv --python 3.12 "$REPO_ROOT/.venv"
+fi
+APP_VERSION="$(python3 -c "import sys; sys.path.insert(0, '$SHELL_DIR'); from freefall_shell.version import __version__; print(__version__)" 2>/dev/null || echo "0.3.0")"
+echo "==> Packaging Freefall.app v${APP_VERSION}"
 
 # Resolve standalone CPython 3.12 runtime directory from .venv/bin/python symlink
 REAL_PY="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$VENV_PY")"
@@ -73,7 +78,7 @@ fi
 
 printf 'APPL????' > "$APP_DIR/Contents/PkgInfo"
 
-cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
+cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -95,7 +100,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.2.0</string>
+	<string>${APP_VERSION}</string>
 	<key>CFBundleVersion</key>
 	<string>1</string>
 	<key>LSApplicationCategoryType</key>

@@ -12,7 +12,8 @@ from freefall.decide.base import Answer, Decider, Question
 from freefall.decide.local import LocalDecider
 from freefall.types import Frame
 
-from .settings import get_gemini_api_key
+from .sensenova_client import get_sensenova_client
+from .settings import get_gemini_api_key, load_settings
 
 DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
 DECISION_MODEL = "gemini-decision-1"
@@ -79,24 +80,58 @@ async def decide_async(
     return resp.json()
 
 
+def _sensenova_decide_sync(
+    state_text: str,
+    questions: dict[str, dict[str, Any]],
+    jpeg: bytes | None = None,
+    *,
+    timeout: float = 15.0,
+) -> dict[str, Any] | None:
+    """Try local SenseNova-Decision-4B first when enabled & installed; returns None on fallback."""
+    try:
+        s = load_settings()
+        if not getattr(s, "sensenova_enabled", True):
+            return None
+        client = get_sensenova_client(s)
+        if not client.is_available():
+            return None
+        sn_q: dict[str, dict[str, Any]] = {}
+        noul_keys: set[str] = set()
+        for qk, qv in questions.items():
+            qtype = str(qv.get("type") or "")
+            if qtype == "noul":
+                noul_keys.add(qk)
+                sn_q[qk] = {
+                    "type": "choice",
+                    "instructions": str(qv.get("instructions") or ""),
+                    "criteria": {"yes": "True / yes", "no": "False / no"},
+                }
+            else:
+                sn_q[qk] = dict(qv)
+        data = client.decide_sync(state_text, sn_q, jpeg_bytes=jpeg, timeout=timeout)
+        answers = dict(data.get("answers") or {})
+        for qk in noul_keys:
+            row = dict(answers.get(qk) or {})
+            probs = row.get("probabilities") or {}
+            if isinstance(probs, dict) and "yes" in probs:
+                row["noul"] = float(probs["yes"])
+            else:
+                row["noul"] = 1.0 if row.get("choice") == "yes" else 0.0
+            answers[qk] = row
+        data["answers"] = answers
+        data["_backend"] = "sensenova-decision-4b"
+        return data
+    except Exception:
+        return None
+
+
 def estimate_initial_budget(
     task: str,
     jpeg: bytes | None = None,
     *,
     skip_cloud: bool = False,
 ) -> tuple[int, str]:
-    """Use gemini-decision-1 to assign a dynamic initial turn budget (>= 16, <= 30)."""
-    if skip_cloud:
-        return 18, "local"
-    blocks: str | list[dict[str, Any]]
-    if jpeg:
-        blocks = [
-            {"type": "text", "text": f"Desktop task: {task}"},
-            build_image_block(jpeg, resolution="low"),
-        ]
-    else:
-        blocks = f"Desktop task: {task}"
-
+    """Use local SenseNova-Decision-4B (preferred) or gemini-decision-1 for dynamic turn budgets (16..30)."""
     questions = {
         "complexity": {
             "type": "choice",
@@ -108,6 +143,23 @@ def estimate_initial_budget(
             },
         }
     }
+    sn_data = _sensenova_decide_sync(f"Desktop task: {task}", questions, jpeg=jpeg, timeout=10.0)
+    if sn_data is not None:
+        ans = (sn_data.get("answers") or {}).get("complexity") or {}
+        choice = str(ans.get("choice") or "medium")
+        budget = _COMPLEXITY_BUDGETS.get(choice, 18)
+        return max(16, budget), f"{choice} (sensenova)"
+
+    if skip_cloud:
+        return 18, "local"
+    blocks: str | list[dict[str, Any]]
+    if jpeg:
+        blocks = [
+            {"type": "text", "text": f"Desktop task: {task}"},
+            build_image_block(jpeg, resolution="low"),
+        ]
+    else:
+        blocks = f"Desktop task: {task}"
     try:
         data = decide_sync(blocks, questions, timeout=8.0)
         ans = (data.get("answers") or {}).get("complexity") or {}
@@ -171,6 +223,23 @@ async def evaluate_progress(
             },
         },
     }
+    import asyncio
+
+    state_txt = f"Task: {task}\nTurns used: {turns_used}/{budget}\nRecent actions: {hist}"
+    sn_data = await asyncio.to_thread(_sensenova_decide_sync, state_txt, questions, jpeg, timeout=12.0)
+    if sn_data is not None:
+        answers = sn_data.get("answers") or {}
+        tc = float((answers.get("task_complete") or {}).get("noul") or 0.0)
+        mp = float((answers.get("making_progress") or {}).get("noul") or 0.0)
+        ba = str((answers.get("budget_action") or {}).get("choice") or "finish_and_report")
+        conf = float((answers.get("budget_action") or {}).get("confidence") or 0.5)
+        return {
+            "task_complete": tc,
+            "making_progress": mp,
+            "budget_action": ba,
+            "confidence": conf,
+            "source": "sensenova-decision-4b",
+        }
     try:
         data = await decide_async(blocks, questions, timeout=10.0)
         answers = data.get("answers") or {}
@@ -249,6 +318,34 @@ class GeminiDecider(Decider):
                     "instructions": q.instructions,
                     "criteria": [f"Level {i} on scale 0..{lvls - 1}" for i in range(lvls)],
                 }
+
+        import asyncio
+
+        first_jpeg = next((fr.jpeg for fr in images if getattr(fr, "jpeg", None)), None)
+        sn_ctx = text or ""
+        if state:
+            sn_ctx = f"{sn_ctx}\nState: {state}".strip()
+        sn_data = await asyncio.to_thread(_sensenova_decide_sync, sn_ctx or "(no context)", q_map, first_jpeg, timeout=12.0)
+        if sn_data is not None:
+            raw_answers = sn_data.get("answers") or {}
+            ms = (time.perf_counter() - t0) * 1000.0
+            out = []
+            for q in questions:
+                row = raw_answers.get(q.name) or {}
+                ans = Answer(q.name, q.kind, backend="sensenova:decision-4b", latency_ms=ms)
+                ans.confidence = float(row["confidence"]) if row.get("confidence") is not None else None
+                if q.kind == "predicate":
+                    ans.probability = float(row.get("noul") if row.get("noul") is not None else 0.5)
+                elif q.kind == "choice":
+                    id_map = choice_lookup[q.name]
+                    chosen_id = str(row.get("choice") or "")
+                    ans.choice = id_map.get(chosen_id)
+                    raw_probs = row.get("probabilities") or {}
+                    ans.probabilities = {id_map[k]: float(v) for k, v in raw_probs.items() if k in id_map}
+                elif q.kind == "score":
+                    ans.score = float(row.get("score") or 0.0)
+                out.append(ans)
+            return out
 
         try:
             data = await decide_async(blocks, q_map, timeout=10.0)

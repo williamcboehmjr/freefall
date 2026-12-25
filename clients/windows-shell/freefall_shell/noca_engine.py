@@ -53,6 +53,7 @@ from .noca_hybrid import (
     _normalize_url_target,
 )
 from .platform_utils import ensure_dpi_aware, subprocess_creation_flags
+from .sensenova_client import get_sensenova_client
 from .settings import RUNS_DIR, get_ollama_base_url, list_ollama_models
 from .win_open import foreground_display
 
@@ -676,6 +677,7 @@ class NocaToolRuntime:
         self.on_screenshot = on_screenshot
         self._state_seq = 0
         self._states: dict[str, dict[str, Any]] = {}
+        self._last_jpeg: bytes | None = None
         # Map upgraded full-res image URL -> fallback thumb URL discovered by browser_inspect_page
         self._thumb_fallbacks: dict[str, str] = {}
 
@@ -856,6 +858,7 @@ class NocaToolRuntime:
                     payload = {"ok": False, "error": "No computer adapter available"}
                 else:
                     jpg, w, h, fg_wid, fg_title = await self.computer.capture()
+                    self._last_jpeg = jpg
                     sid = self._next_state(w, h, fg_wid, fg_title)
                     image_bytes = jpg
                     if self.on_screenshot:
@@ -879,9 +882,24 @@ class NocaToolRuntime:
                         payload = {"ok": False, "error": err}
                     else:
                         w, h = st["w"], st["h"]
-                        line = self._build_computer_line(name, args, w, h)
+                        grounded_meta: dict[str, Any] = {}
+                        exec_args = dict(args)
+                        if name == "computer_click" and str(exec_args.get("target") or "").strip() and self._last_jpeg:
+                            sn = get_sensenova_client()
+                            if sn.is_available():
+                                box = await asyncio.to_thread(sn.locate_bbox, str(exec_args["target"]).strip(), self._last_jpeg)
+                                if box is not None:
+                                    exec_args["x"] = box["cx_1000"]
+                                    exec_args["y"] = box["cy_1000"]
+                                    grounded_meta = {
+                                        "grounded_via": "sensenova-decision-4b",
+                                        "target": str(exec_args["target"]).strip(),
+                                        "confidence": box["confidence"],
+                                        "ground_ms": box["ms"],
+                                    }
+                        line = self._build_computer_line(name, exec_args, w, h)
                         if not line:
-                            payload = {"ok": False, "error": f"Invalid arguments for {name}: {args}"}
+                            payload = {"ok": False, "error": f"Invalid arguments for {name}: {exec_args}"}
                         else:
                             act_ok, detail = await self.computer.execute_line(line, frame_width=w, frame_height=h)
                             if not act_ok:
@@ -889,6 +907,7 @@ class NocaToolRuntime:
                             else:
                                 await asyncio.sleep(1.0 if name == "computer_click" else 0.45)
                                 jpg, nw, nh, fg_wid, fg_title = await self.computer.capture()
+                                self._last_jpeg = jpg
                                 new_sid = self._next_state(nw, nh, fg_wid, fg_title)
                                 image_bytes = jpg
                                 if self.on_screenshot:
@@ -900,6 +919,7 @@ class NocaToolRuntime:
                                     "new_state_id": new_sid,
                                     "foreground_window": fg_title,
                                     "note": "Updated screenshot attached.",
+                                    **grounded_meta,
                                 }
 
             elif name == "computer_wait":
@@ -1330,15 +1350,16 @@ def _profile_tools(profile: ProfileName) -> list[dict[str, Any]]:
         _fn("computer_observe", "Capture a fresh screenshot and return a state_id for subsequent GUI actions.", {}),
         _fn(
             "computer_click",
-            "Click at normalized 0..1000 coordinates bound to state_id (0,0 top-left; 1000,1000 bottom-right). Returns a fresh screenshot.",
+            "Click a UI element bound to state_id by target description (uses fast SenseNova-Decision-4B bbox grounding when enabled) or by normalized 0..1000 coordinates (x, y). Returns a fresh screenshot.",
             {
                 "state_id": {"type": "string"},
+                "target": {"type": "string", "description": "Optional visual description of the element to click (e.g. 'Sign in button')."},
                 "x": {"type": "integer", "description": "X coordinate on 0..1000 grid."},
                 "y": {"type": "integer", "description": "Y coordinate on 0..1000 grid."},
                 "button": {"type": "string", "enum": ["left", "right", "middle"]},
                 "clicks": {"type": "integer", "description": "1 for single click, 2 for double click."},
             },
-            ["state_id", "x", "y"],
+            ["state_id"],
         ),
         _fn(
             "computer_type",
@@ -1725,6 +1746,7 @@ class NocaStepExecutor:
             "- Do NOT call computer_observe() again immediately after an action — every action already returns a fresh screenshot and new_state_id.\n"
             "- Pass the latest state_id/new_state_id to computer_click / computer_type / computer_press / computer_scroll.\n"
             "- Coordinates are single integers on a 0-1000 normalized grid (e.g. x=409, y=278). Never pass arrays like [409, 1000].\n"
+            "- When clicking a clearly named visible control, you may pass `target=\"<element description>\"` to `computer_click(state_id=..., target=...)` for fast SenseNova-Decision-4B bounding-box grounding.\n"
             "- Perform ONE visual action at a time and inspect the returned fresh screenshot before the next action.\n"
             "- IDENTITY GROUNDING: Before scrolling or acting on a named person's profile, verify it matches the task: check friend status (for a friend, confirm NO 'Add friend' button is shown — look for 'Friends'/'Message'/mutual friends), location, bio, and context. If the profile does NOT match (e.g. wrong location or 'Add friend' is visible for a friend), DO NOT scroll their timeline — go back to search results (Back button / Cmd+[) and open the next matching candidate.\n"
             "- When scrolling a timeline or feed to find a specific post, do at most 3-4 scrolls per profile. If not found, STOP and call terminate(status='blocked', conclusion='Not found on this profile after scrolling ...') instead of repeating identical scrolls.\n"

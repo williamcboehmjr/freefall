@@ -1,0 +1,156 @@
+name: Freefall Desktop Shell Release Builder
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build & publish (e.g. v0.3.0)"
+        required: true
+        type: string
+      create_release:
+        description: "Create GitHub Release if it does not exist"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-release:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      ver: ${{ steps.meta.outputs.ver }}
+    steps:
+      - name: Determine release tag
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          CREATE_REL: ${{ inputs.create_release }}
+          REPO: ${{ github.repository }}
+        run: |
+          TAG="${EVENT_TAG}"
+          if [[ -z "${TAG}" ]]; then
+            echo "error: missing release tag" >&2
+            exit 1
+          fi
+          VER="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "ver=${VER}" >> "$GITHUB_OUTPUT"
+          if [[ "${CREATE_REL}" == "true" ]]; then
+            if ! gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
+              gh release create "${TAG}" --repo "${REPO}" --title "Freefall Shell ${TAG}" --generate-notes
+            fi
+          fi
+
+  build-windows-x64:
+    needs: prepare-release
+    runs-on: windows-latest
+    env:
+      RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
+      RELEASE_VER: ${{ needs.prepare-release.outputs.ver }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build Freefall.exe (PyInstaller)
+        shell: pwsh
+        run: |
+          Set-Location clients\windows-shell
+          .\scripts\build_windows.ps1 -BuildExe -SkipShortcuts
+          $outZip = "dist\Freefall_${env:RELEASE_VER}_windows_x64.zip"
+          if (Test-Path $outZip) { Remove-Item $outZip -Force }
+          Compress-Archive -Path "dist\Freefall\*" -DestinationPath $outZip -Force
+          Get-Item $outZip | Select-Object Name,Length
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: clients/windows-shell/dist/Freefall_*_windows_x64.zip
+
+      - name: Attach Windows zip to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${env:RELEASE_TAG}" "clients\windows-shell\dist\Freefall_${env:RELEASE_VER}_windows_x64.zip" --clobber
+
+  build-macos-arm64:
+    needs: prepare-release
+    runs-on: macos-latest
+    env:
+      RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
+      RELEASE_VER: ${{ needs.prepare-release.outputs.ver }}
+      FREEFALL_LOCAL_SIGN: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Install uv
+        run: curl -LsSf https://astral.sh/uv/install.sh | sh
+
+      - name: Build macOS ARM64 DMG
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          bash clients/windows-shell/scripts/build_macos_dmg.sh
+          mv "dist/Freefall-macOS.dmg" "dist/Freefall_${RELEASE_VER}_macos_arm64.dmg"
+          ls -lh "dist/Freefall_${RELEASE_VER}_macos_arm64.dmg"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: dist/Freefall_*_macos_arm64.dmg
+
+      - name: Attach macOS DMG to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${RELEASE_TAG}" "dist/Freefall_${RELEASE_VER}_macos_arm64.dmg" --clobber
+
+  publish-manifest:
+    needs: [prepare-release, build-windows-x64, build-macos-arm64]
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
+      RELEASE_VER: ${{ needs.prepare-release.outputs.ver }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+
+      - name: Generate and upload latest.json
+        run: |
+          NOTES="$(gh release view "${RELEASE_TAG}" --json body -q .body || true)"
+          WIN_ZIP="$(find release-artifacts -name 'Freefall_*_windows_x64.zip' | head -n 1)"
+          MAC_DMG="$(find release-artifacts -name 'Freefall_*_macos_arm64.dmg' | head -n 1)"
+          python3 clients/windows-shell/scripts/generate_latest_json.py \
+            --version "${RELEASE_TAG}" \
+            --repo "${{ github.repository }}" \
+            --notes "${NOTES}" \
+            --windows-zip "${WIN_ZIP}" \
+            --macos-dmg "${MAC_DMG}" \
+            --out latest.json
+          cat latest.json
+          gh release upload "${RELEASE_TAG}" latest.json --clobber

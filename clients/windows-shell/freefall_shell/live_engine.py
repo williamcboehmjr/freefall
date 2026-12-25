@@ -52,6 +52,7 @@ from freefall.tasks import TaskStore
 from freefall.types import Frame, ToolSpec
 
 from .memory import build_agent_context, record_experience_async, remember_fact
+from .sensenova_client import get_sensenova_client
 from .settings import RUNS_DIR, AppSettings, get_gemini_api_key, resolve_audio_device
 from .uia import WindowsUIAProvider
 from .win_open import open_target, resolve_display_by_name
@@ -636,6 +637,10 @@ class FreefallLiveAgent(LiveAgent):
             self.s.record_event("transcript", role="agent", text=self.agent_text[-400:], final=True)
         elif ev.kind == "usage" and ev.usage:
             u = self.metrics.usage
+            try:
+                _cost = float(u.cost(self.s.settings.live_model))
+            except Exception:
+                _cost = 0.0
             payload = {
                 "in_text": int(u.in_text),
                 "in_audio": int(u.in_audio),
@@ -643,7 +648,7 @@ class FreefallLiveAgent(LiveAgent):
                 "out_text": int(u.out_text),
                 "out_audio": int(u.out_audio),
                 "total": int(u.total()),
-                "cost": float(u.cost(self.s.settings.live_model)),
+                "cost": _cost,
             }
             self.s.record_event("usage", **payload)
             self.s.engine.usage_updated.emit(payload)
@@ -1646,7 +1651,31 @@ class LiveSessionEngine(QObject):
                 self.screenshot_updated.emit(first_frame.jpeg)
 
             backend = make_live_backend(cfg.live_provider, cfg, silence_ms=int(settings.live_silence_ms))
-            grounder = ProviderGrounder(cfg.grounder, cfg)
+            if cfg.grounder.strip().lower().startswith("sensenova"):
+                sn_client = get_sensenova_client(settings)
+                fallback_spec = settings.provider if str(settings.provider).startswith("ollama:") else "ollama:qwen3.5:9b"
+                fb_grounder = ProviderGrounder(fallback_spec, cfg)
+
+                class _SenseNovaGrounder:
+                    def __init__(self) -> None:
+                        self.name = "sensenova:decision-4b"
+                        self.calls = 0
+                        self.input_tokens = 0
+                        self.output_tokens = 0
+
+                    async def locate(self, target: str, frame: Frame) -> tuple[int, int] | None:
+                        self.calls += 1
+                        if sn_client.is_available() and getattr(frame, "jpeg", None):
+                            box = await asyncio.to_thread(sn_client.locate_bbox, target, frame.jpeg)
+                            if box is not None:
+                                px = max(0, min(frame.width - 1, round(box["cx"] * frame.width)))
+                                py = max(0, min(frame.height - 1, round(box["cy"] * frame.height)))
+                                return px, py
+                        return await fb_grounder.locate(target, frame)
+
+                grounder = _SenseNovaGrounder()
+            else:
+                grounder = ProviderGrounder(cfg.grounder, cfg)
             decider = get_decider("local", cfg)
             resolver = FastResolver(
                 sess.ax_query if settings.use_uia else None,

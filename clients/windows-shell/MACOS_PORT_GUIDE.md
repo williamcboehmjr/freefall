@@ -61,3 +61,17 @@ This document summarizes the cross-platform and Windows Shell (`clients/windows-
 - **GUI Clicking & Vision (`ollama`):** `ollama pull Maternion/mai-ui:8b` (best pure UI grounding at 8B) or `ollama pull qwen3.5:9b` (strongest all-in-one planner + vision + chat).
 - **Local STT:** `faster-whisper` (`large-v3-turbo`).
 - **Local TTS:** `kokoro-onnx` (`af_heart` default).
+
+## 6. SenseNova-Decision-4B (Local Clicker & Judge), Gemini Live 1 & Auto-Updater
+- **SenseNova-Decision-4B (`freefall_shell/sensenova_client.py`):**
+  - On **macOS Apple Silicon**, run: `bash clients/windows-shell/scripts/setup_sensenova.sh`
+    - Clones `OpenSenseNova/SenseNova-Decision` to `~/.freefall/sensenova-decision`, patches two-file `--worker` mode (`MODEL.gguf MMPROJ.gguf --worker`), compiles with Metal, and downloads Q4_K_M + F16 `mmproj` (~3.4 GB) to `~/.freefall/models/sensenova-decision-4b-q4/`.
+  - On **Windows NVIDIA CUDA**, run: `.\scripts\build_windows.ps1 -SetupSenseNova`
+  - **Optional LAN sharing:** Run SenseNova HTTP server on Windows and enter its URL in macOS **Settings → Models → SenseNova URL**.
+  - Routes `decisions.py` (turn budgets, progress checks, `Decider`), `live_engine.py` (`SenseNovaGrounder`), and `noca_engine.py` (`computer_click(state_id=..., target="...")`) locally with zero cloud tokens.
+- **Voice Live Button (`gemini-live-1`):**
+  - Default `voice_backend` is now `"gemini-live"` and default `live_model` is `"gemini-live-1"` (verified compatible with Freefall's `BidiGenerateContent` WebSocket). Switch back to `"local-whisper"` anytime in **Settings → Voice & Audio**.
+- **Auto-Updater & GitHub Release Builder:**
+  - `freefall_shell/updater.py` + **Settings → Updates** checks `releases/latest/download/latest.json` (with GitHub Releases API and `git pull --ff-only` fallbacks), verifies SHA-256, and swaps/relaunches `.zip` (Windows) or `.dmg` (macOS).
+  - `.github/workflows/shell-release.yml` + `scripts/generate_latest_json.py` build Windows x64 `.zip` + macOS ARM64 `.dmg` + `latest.json` on GitHub Release publish or manual `workflow_dispatch`.
+

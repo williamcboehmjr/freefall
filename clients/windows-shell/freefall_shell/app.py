@@ -12,7 +12,7 @@ import sys
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, Signal
+from PySide6.QtCore import QEvent, QObject, QTimer, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
@@ -34,6 +34,7 @@ from .overlay import ScreenOverlayManager
 from .platform_utils import check_macos_input_permission
 from .run_watcher import RunsWatcher
 from .runner import FreefallRunner
+from .sensenova_client import get_sensenova_client
 from .settings import RUNS_DIR, apply_ollama_env, get_gemini_api_key, load_settings, save_settings, sync_start_on_login
 from .ui import (
     ActionPromptCard,
@@ -45,6 +46,7 @@ from .ui import (
     TrayController,
     _activate_macos_app,
 )
+from .updater import UpdateInfo, UpdaterWorker
 from .voice import VoiceController
 
 
@@ -174,7 +176,7 @@ class FreefallShell(QObject):
         self._position_windows()
         self._wire_signals()
 
-        if getattr(self.settings, "voice_backend", "local-whisper") == "local-whisper":
+        if getattr(self.settings, "voice_backend", "gemini-live") == "local-whisper":
             self.local_stt.preload_async(getattr(self.settings, "stt_model", "large-v3-turbo"))
             if getattr(self.settings, "local_chat_enabled", True) and self.settings.voice_enabled:
                 self.local_tts.preload_async()
@@ -189,6 +191,10 @@ class FreefallShell(QObject):
         self.hotkeys.start()
         self.runs_watcher.start()
         self.brain_bridge.start()
+        self._updater = UpdaterWorker(self)
+        self._updater.check_done.connect(self._on_startup_update_check)
+        if getattr(self.settings, "auto_check_updates", True):
+            QTimer.singleShot(3000, lambda: self._updater.check_async(getattr(self.settings, "update_repo", "williamcboehmjr/freefall")))
         if sys.platform == "darwin" and not check_macos_input_permission(prompt=True):
             self.panel.append_log(
                 "warn",
@@ -578,8 +584,15 @@ class FreefallShell(QObject):
             return
         self.caption.show_message(text, anchor_x=self.panel.x(), anchor_y=self.panel.y() + self.panel.height() + 4)
 
+    def _on_startup_update_check(self, info: UpdateInfo) -> None:
+        if info.available:
+            msg = f"Update available: {info.latest_version} — open Settings → Updates to install."
+            self.panel.append_log("meta", msg)
+            if getattr(self.settings, "screen_callouts_enabled", True):
+                self._show_screen_callout(msg, kind="speech", sticky=False)
+
     def _on_hotkey_pressed(self) -> None:
-        use_local = getattr(self.settings, "voice_backend", "local-whisper") == "local-whisper"
+        use_local = getattr(self.settings, "voice_backend", "gemini-live") == "local-whisper"
         if self.settings.push_to_talk:
             if use_local:
                 if not self.local_stt.is_listening:
@@ -607,7 +620,7 @@ class FreefallShell(QObject):
                 self._set_state("thinking")
 
     def _toggle_live(self) -> None:
-        use_local = getattr(self.settings, "voice_backend", "local-whisper") == "local-whisper"
+        use_local = getattr(self.settings, "voice_backend", "gemini-live") == "local-whisper"
         if self.local_stt.is_listening:
             self.local_stt.stop()
             return
@@ -1023,6 +1036,10 @@ class FreefallShell(QObject):
         self.local_stt.close()
         self.local_tts.close()
         self.live.close()
+        try:
+            get_sensenova_client().close()
+        except Exception:
+            pass
         self.voice.interrupt_speech()
         self.overlay.close_all()
         if self._bridge is not None:
