@@ -7,6 +7,7 @@ import os
 import re
 import sys
 from pathlib import Path
+from urllib.parse import urlparse
 
 from PySide6.QtCore import (
     QEasingCurve,
@@ -743,6 +744,235 @@ class StatusPill(QWidget):
         _move_widget_to_corner(self, corner, offset_y=0)
 
 
+_TICKER_SUPPRESS_RE = re.compile(
+    r"(?i)("
+    r"tailing\s+.*\.jsonl"
+    r"|dynamic\s+budget:"
+    r"|budget\s+extended"
+    r"|extended\s+tool\s+budget"
+    r"|budget\s+extension"
+    r"|agent\s+memory\s+ready"
+    r"|run\s+ended:"
+    r"|turn\s+\d+:\s+\d+\s+cmd"
+    r"|turn\s+\d+\s+emitted\s+0"
+    r"|blocked\s+duplicate\s+click"
+    r"|coord_normalized"
+    r"|planner\s+model\s+switched\s+to"
+    r"|connecting\s+live\s*\("
+    r"|watch\s+armed"
+    r"|uia\s+on\b"
+    r"|mcp\s+drive\s+consent:"
+    r"|mcp\s+action\s+(?:approved|denied)"
+    r"|settings\s+saved\s*&\s*applied"
+    r"|compacting\s+agent\s+memory"
+    r"|^memory:\s+\d+\s+active"
+    r")"
+)
+_SENSITIVE_TEXT_RE = re.compile(
+    r"(?i)(password|passwd|passcode|secret|token|api[_\s-]?key|\bpin\b|ssn|cvv)"
+)
+
+
+def _short_host(raw: str) -> str:
+    s = (raw or "").strip().strip("'\"")
+    if not s:
+        return ""
+    if "://" not in s and "." in s and " " not in s:
+        s = "https://" + s
+    try:
+        parsed = urlparse(s)
+        host = (parsed.hostname or "").strip()
+        if host.startswith("www."):
+            host = host[4:]
+        if host:
+            return host
+    except Exception:
+        pass
+    return s.split("/", 1)[0].strip()
+
+
+def _ticker_clip(text: str, limit: int = 72) -> str:
+    clean = re.sub(r"\s+", " ", (text or "")).strip()
+    if len(clean) <= limit:
+        return clean
+    return clean[: limit - 1].rstrip(" ,;:-") + "…"
+
+
+def _extract_arg(args: str, *names: str) -> str:
+    for name in names:
+        m = re.search(rf"""(?:^|[\s,])\b{re.escape(name)}\s*=\s*(['"])(.*?)\1""", args)
+        if m:
+            return m.group(2).strip()
+        m = re.search(rf"""(?:^|[\s,])\b{re.escape(name)}\s*=\s*([^,\s)]+)""", args)
+        if m:
+            return m.group(1).strip().strip("'\"")
+    return ""
+
+
+def _humanize_key_press(key_text: str) -> str:
+    k = (key_text or "").strip().strip("'\"").lower()
+    if k in {"return", "enter"}:
+        return "Pressing Enter…"
+    if k in {"esc", "escape"}:
+        return "Pressing Escape…"
+    return "Using a shortcut…"
+
+
+def _humanize_typed_text(txt: str) -> str:
+    clean = (txt or "").strip()
+    if not clean or len(clean) > 24 or _SENSITIVE_TEXT_RE.search(clean):
+        return "Typing…"
+    return f"Typing “{_ticker_clip(clean, 24)}”…"
+
+
+def _humanize_ticker(kind: str, msg: str) -> str | None:
+    """Translate technical engine/runner logs into short plain-English ticker text."""
+    if kind == "timing":
+        return None
+    raw = re.sub(r"\s+", " ", (msg or "")).strip()
+    if not raw:
+        return None
+
+    # Check high-priority human-facing lifecycle messages before suppression.
+    if re.search(r"(?i)paused:\s*user\s+moved\s+mouse", raw):
+        return "Paused — you took over the mouse"
+
+    m_ask = re.match(r"^(?:\[[^\]]+\]\s*)?ask_user:\s*(.+)$", raw, flags=re.IGNORECASE)
+    if m_ask:
+        return _ticker_clip(m_ask.group(1))
+
+    if re.search(
+        r"(?i)(halted.*loop|stopped\s+scrolling|scroll\s+produced\s+identical)", raw
+    ):
+        return "Pausing — didn't find what I needed"
+
+    if re.search(r"(?i)kill\s+switch", raw):
+        return "Stopped"
+
+    if _TICKER_SUPPRESS_RE.search(raw) or re.search(r"(?i)\bstep_details\b", raw):
+        return None
+
+    if re.search(r"(?i)(verifying\s+screen\s+state|\bassessor\b)", raw):
+        return "Double-checking the result…"
+
+    if re.search(r"(?i)live\s+connected", raw):
+        return "Listening — go ahead and speak"
+
+    if re.search(r"(?i)turn\s+\d+\s+planning", raw):
+        return "Thinking through next step…"
+
+    if re.search(r"(?i)thinking\s+deeper", raw):
+        return "Taking a closer look…"
+
+    if re.search(r"(?i)\bnoca\s+replan\b", raw):
+        return "Adjusting the plan…"
+
+    m_plan = re.match(r"(?i)^noca\s+plan\b(?:\s*\([^)]*\))?:\s*(.*)$", raw)
+    if m_plan:
+        first = m_plan.group(1).split("|", 1)[0].strip()
+        first = re.sub(r"^\[[^\]]+\]\s*", "", first).strip()
+        if first:
+            return _ticker_clip(f"Working on: {first}")
+        return "Planning next steps…"
+
+    # NOCA / structured tool calls: "[s1] tool_name(args...)"
+    m_tool = re.match(r"^(?:\[[^\]]+\]\s*)?([a-z]+_[a-z0-9_]+)\((.*)\)$", raw)
+    if m_tool:
+        tool = m_tool.group(1).lower()
+        args = m_tool.group(2)
+        if tool == "browser_open_url":
+            host = _short_host(_extract_arg(args, "url", "href") or args)
+            return _ticker_clip(f"Opening {host}…") if host else "Opening webpage…"
+        if tool == "browser_search_web":
+            q = _extract_arg(args, "query", "q")
+            if q and len(q) <= 32:
+                return f"Searching for “{q}”…"
+            return "Searching the web…"
+        if tool == "browser_inspect_page":
+            return "Reading the webpage…"
+        if tool == "browser_download_url":
+            url_arg = _extract_arg(args, "url", "href", "path")
+            fname = Path(urlparse(url_arg).path).name if url_arg else ""
+            if fname and "." in fname and len(fname) <= 36:
+                return f"Downloading {fname}…"
+            return "Downloading file…"
+        if tool == "browser_list_tabs":
+            return "Checking open tabs…"
+        if tool == "browser_read_tab":
+            return "Reading the current tab…"
+        if tool == "browser_switch_tab":
+            return "Switching browser tabs…"
+        if tool == "terminal_open_app":
+            app = _extract_arg(args, "app", "name", "target") or args.strip().strip("'\"")
+            return _ticker_clip(f"Opening {app}…") if app else "Opening app…"
+        if tool in {"terminal_list_dir", "terminal_read_file", "terminal_stat_file"}:
+            return "Checking your files…"
+        if tool == "terminal_run_cmd":
+            return "Running a quick command…"
+        if tool == "computer_observe":
+            return "Looking at your screen…"
+        if tool == "computer_click":
+            target = _extract_arg(args, "target", "label", "name", "text")
+            if target:
+                return _ticker_clip(f"Clicking “{target}”…")
+            return "Clicking on screen…"
+        if tool == "computer_type":
+            return _humanize_typed_text(_extract_arg(args, "text", "value", "content"))
+        if tool == "computer_press":
+            return _humanize_key_press(_extract_arg(args, "key", "keys", "combo") or args)
+        if tool == "computer_scroll":
+            return "Scrolling the page…"
+        if tool == "computer_wait":
+            return "Waiting a moment…"
+
+    # Raw Freefall commands: e.g. `1.2  open "Chrome"`, `click 450 300 left`, `type "hi"`
+    m_cmd = re.sub(r"^\d+(?:\.\d+)?\s+", "", raw).strip()
+    m_open = re.match(r"""(?i)^open\s+(?:['"]([^'"]+)['"]|(\S+))""", m_cmd)
+    if m_open:
+        target = (m_open.group(1) or m_open.group(2) or "").strip()
+        if "://" in target or (re.match(r"^[\w.-]+\.[a-z]{2,}(?:/|$)", target, re.IGNORECASE)):
+            host = _short_host(target)
+            return _ticker_clip(f"Opening {host}…") if host else "Opening webpage…"
+        return _ticker_clip(f"Opening {target}…") if target else "Opening app…"
+    if re.match(r"(?i)^click\b", m_cmd):
+        return "Clicking on screen…"
+    m_type = re.match(r"""(?i)^type\s+['"](.*)['"]$""", m_cmd)
+    if m_type:
+        return _humanize_typed_text(m_type.group(1))
+    if re.match(r"(?i)^type\b", m_cmd):
+        return "Typing…"
+    m_press = re.match(r"(?i)^press\s+(.+)$", m_cmd)
+    if m_press:
+        return _humanize_key_press(m_press.group(1))
+    if re.match(r"(?i)^scroll\b", m_cmd):
+        return "Scrolling…"
+    if re.match(r"(?i)^wait\b", m_cmd):
+        return "Waiting a moment…"
+
+    # Demo learner capture lines.
+    if raw.startswith("👁 #"):
+        return "Learning your steps…"
+
+    # Clean fallback: strip technical brackets, model tags, timings, and prefixes.
+    clean = raw
+    clean = re.sub(r"\[(?:step_\d+|s\d+)\]\s*", "", clean, flags=re.IGNORECASE)
+    clean = re.sub(
+        r"\[(?:browser_use|computer_use|terminal_use|uia|vision|instant|open|gemma)[^\]]*\]\s*",
+        "",
+        clean,
+        flags=re.IGNORECASE,
+    )
+    clean = re.sub(r"\(\s*(?:ollama|gemini|sensenova|opencode):[^)]*\)", "", clean, flags=re.IGNORECASE)
+    clean = re.sub(r"\[\s*\d+(?:\.\d+)?\s*ms\s*\]", "", clean, flags=re.IGNORECASE)
+    clean = re.sub(r"\bNOCA\s*", "", clean, flags=re.IGNORECASE)
+    clean = re.sub(r"(?i)^done\s+after\s+\d+\s+turn[s]?[^:]*:\s*", "", clean)
+    clean = re.sub(r"^[→◆·▶•✓✕!👁\s]+", "", clean)
+    clean = re.sub(r"\s+", " ", clean).strip()
+    if not clean:
+        return None
+    return _ticker_clip(clean)
+
+
 class FreefallPanel(QWidget):
     """Single floating dark-glass bar with expandable/collapsible sections and an executing dot state."""
 
@@ -1453,12 +1683,13 @@ class FreefallPanel(QWidget):
         self._log.appendPlainText(line)
         clean = (msg or "").replace("\n", " ").strip()
         if clean:
-            short = clean if len(clean) <= 95 else clean[:92] + "…"
-            self._live_ticker.setText(f"{prefix} {short}")
-            if self._dot_mode:
-                self._live_ticker.show()
-                self._fit_dot_hud()
-                self._ticker_hide_timer.start()
+            friendly = _humanize_ticker(kind, msg)
+            if friendly:
+                self._live_ticker.setText(friendly)
+                if self._dot_mode:
+                    self._live_ticker.show()
+                    self._fit_dot_hud()
+                    self._ticker_hide_timer.start()
 
     def set_screenshot(self, jpeg_bytes: bytes) -> None:
         pix = QPixmap()
