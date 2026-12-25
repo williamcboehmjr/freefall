@@ -1406,6 +1406,19 @@ def _ollama_chat(
     num_predict: int = 512,
     timeout: float = 45.0,
 ) -> dict[str, Any]:
+    if base_url.rstrip("/").lower().endswith("/v1"):
+        from .opencode_model import openai_chat_as_ollama
+
+        return openai_chat_as_ollama(
+            base_url,
+            model,
+            messages,
+            tools=tools,
+            fmt=fmt,
+            think=think,
+            num_predict=num_predict,
+            timeout=max(float(timeout), 90.0),
+        )
     payload: dict[str, Any] = {
         "model": model,
         "messages": messages,
@@ -2111,8 +2124,15 @@ class NocaOrchestrator:
         computer: ComputerAdapter | None = None,
         runs_dir: Path | None = None,
     ) -> None:
-        self.base_url = get_ollama_base_url(ollama_base_url)
-        self.model = _resolve_ollama_model(provider, self.base_url)
+        from .opencode_model import is_opencode_or_openai_provider, resolve_openai_target
+
+        if is_opencode_or_openai_provider(provider):
+            b_url, model_id, _api_key = resolve_openai_target(provider)
+            self.base_url = b_url
+            self.model = model_id
+        else:
+            self.base_url = get_ollama_base_url(ollama_base_url)
+            self.model = _resolve_ollama_model(provider, self.base_url)
         self.computer = computer
         self.runs_dir = runs_dir or RUNS_DIR
 

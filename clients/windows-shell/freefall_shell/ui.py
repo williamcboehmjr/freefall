@@ -754,6 +754,7 @@ class FreefallPanel(QWidget):
     sections_changed = Signal(dict)  # {show_transcript, show_live_log, show_preview, panel_collapsed}
 
     _MODELS = (
+        ("OpenCode Active", "opencode:active"),
         ("Hydrogen", "gemini:gemini-4-hydrogen"),
         ("Flash-Lite", "gemini:gemini-3.5-flash-lite"),
         ("Neon", "gemini:gemini-4-neon"),
@@ -2688,12 +2689,14 @@ class SettingsDialog(QDialog):
                 self._ollama_status.setText("Ollama unreachable")
                 self._ollama_status.setStyleSheet("font-size: 11px; font-weight: 600; color: #F59E0B;")
         planner_items = [
+            "opencode:active",
             "gemini:gemini-4-hydrogen",
             "gemini:gemini-3.5-flash-lite",
             "gemini:gemini-4-neon",
             *local,
         ]
         grounder_items = [
+            "opencode:active",
             "gemini:gemini-3.5-flash-lite",
             "gemini-computer-use:gemini-3.5-flash-lite",
             "gemini:gemini-4-hydrogen",

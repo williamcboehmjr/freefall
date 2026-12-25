@@ -40,11 +40,13 @@ class SmartSession(Session):
     """Session subclass using SmartSessionBrain, local/Gemini decider, and full summary reporting."""
 
     def brain(self, provider=None, decider=None, planning=False, model=None):
+        from .opencode_model import is_noca_provider
+
         cfg = self.cfg
         active_spec = provider or cfg.provider
         if decider is not None:
             decision = decider
-        elif str(active_spec or "").strip().lower().startswith("ollama:"):
+        elif is_noca_provider(active_spec):
             decision = LocalDecider()
         else:
             decision = GeminiDecider()
@@ -145,7 +147,9 @@ class SmartSession(Session):
                         f"{getattr(b.provider, 'vendor', '')}:{getattr(b.provider, 'model', '')}".strip(":")
                         or self.cfg.provider
                     )
-                    if self.mode != "guide" and active_provider.strip().lower().startswith("ollama:"):
+                    from .opencode_model import is_noca_provider
+
+                    if self.mode != "guide" and is_noca_provider(active_provider):
                         runs_path = Path(self.cfg.runs_dir) if getattr(self.cfg, "runs_dir", "") else RUNS_DIR
                         stop_handle = _NocaStopHandle()
                         orch_noca = NocaOrchestrator(
@@ -408,7 +412,9 @@ def main(argv: list[str] | None = None) -> int:
     cfg.provider = args.provider or saved_provider or cfg.provider or "gemini:gemini-4-hydrogen"
     cfg.max_turns = max(16, int(cfg.max_turns))
     cfg.max_tokens = max(2048, int(cfg.max_tokens))
-    is_local_ollama = str(cfg.provider or "").strip().lower().startswith("ollama:")
+    from .opencode_model import is_noca_provider
+
+    is_local_ollama = is_noca_provider(cfg.provider)
     cfg.max_edge = min(896 if is_local_ollama else 1024, int(cfg.max_edge or 1024))
     cfg.jpeg_quality = min(65 if is_local_ollama else 68, int(cfg.jpeg_quality or 68))
     cfg.app_response_timeout_s = min(0.5, float(cfg.app_response_timeout_s or 0.5))

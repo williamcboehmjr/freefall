@@ -136,7 +136,9 @@ class FreefallRunner(QObject):
 
     def _run_hybrid_loop(self, task: str, settings: AppSettings) -> None:
         try:
-            if str(settings.provider or "").strip().lower().startswith("ollama:"):
+            from .opencode_model import is_noca_provider
+
+            if is_noca_provider(settings.provider):
                 import asyncio
                 from .noca_engine import LocalComputerAdapter, NocaOrchestrator
 

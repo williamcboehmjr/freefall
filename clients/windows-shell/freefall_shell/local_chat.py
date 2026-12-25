@@ -106,27 +106,45 @@ class LocalGemmaChat(QObject):
         clean = (user_text or "").strip()
         if not clean:
             return "", "", 0.0
-        ollama_model = _clean_model_name(model)
+        from .opencode_model import is_opencode_or_openai_provider, openai_chat_as_ollama, resolve_openai_target
+
         with self._lock:
             hist = list(self._history[-8:])
         messages = [{"role": "system", "content": _SYSTEM_PROMPT}] + hist + [{"role": "user", "content": clean}]
-        payload = {
-            "model": ollama_model,
-            "messages": messages,
-            "stream": False,
-            "think": False,
-            "format": "json",
-            "options": {"temperature": 0.3, "num_predict": 220},
-        }
-        req = urllib.request.Request(
-            f"{self._base_url}/api/chat",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
         t0 = time.perf_counter()
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8", "replace"))
+        if is_opencode_or_openai_provider(model) or self._base_url.rstrip("/").lower().endswith("/v1"):
+            if is_opencode_or_openai_provider(model):
+                b_url, m_id, key = resolve_openai_target(model)
+            else:
+                b_url, m_id, key = self._base_url, _clean_model_name(model), None
+            data = openai_chat_as_ollama(
+                b_url,
+                m_id,
+                messages,
+                api_key=key,
+                fmt="json",
+                think=False,
+                num_predict=220,
+                timeout=max(float(timeout), 45.0),
+            )
+        else:
+            ollama_model = _clean_model_name(model)
+            payload = {
+                "model": ollama_model,
+                "messages": messages,
+                "stream": False,
+                "think": False,
+                "format": "json",
+                "options": {"temperature": 0.3, "num_predict": 220},
+            }
+            req = urllib.request.Request(
+                f"{self._base_url}/api/chat",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
         ms = (time.perf_counter() - t0) * 1000.0
         content = str(((data.get("message") or {}).get("content")) or "").strip()
         obj = _extract_json_obj(content)

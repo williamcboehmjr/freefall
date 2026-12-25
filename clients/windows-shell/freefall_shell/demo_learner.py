@@ -239,19 +239,41 @@ def summarize_and_save_demo(
     worked: list[str] = []
 
     try:
-        payload = {
-            "model": model,
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-            "stream": False,
-            "think": True,
-            "format": _LESSON_SCHEMA,
-            "keep_alive": "15m",
-            "options": {"temperature": 0.0, "num_ctx": 8192, "num_predict": 600},
-        }
-        with httpx.Client(timeout=30.0) as client:
-            resp = client.post(f"{base}/api/chat", json=payload)
-        if resp.status_code < 400:
-            raw = str(((resp.json().get("message") or {}).get("content")) or "").strip()
+        from .opencode_model import is_opencode_or_openai_provider, openai_chat_as_ollama, resolve_openai_target
+
+        if is_opencode_or_openai_provider(provider) or base.rstrip("/").lower().endswith("/v1"):
+            if is_opencode_or_openai_provider(provider):
+                b_url, m_id, key = resolve_openai_target(provider)
+            else:
+                b_url, m_id, key = base, model, None
+            o_resp = openai_chat_as_ollama(
+                b_url,
+                m_id,
+                [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                api_key=key,
+                fmt=_LESSON_SCHEMA,
+                think=False,
+                num_predict=600,
+                timeout=60.0,
+            )
+            raw = str(((o_resp.get("message") or {}).get("content")) or "").strip()
+        else:
+            payload = {
+                "model": model,
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                "stream": False,
+                "think": True,
+                "format": _LESSON_SCHEMA,
+                "keep_alive": "15m",
+                "options": {"temperature": 0.0, "num_ctx": 8192, "num_predict": 600},
+            }
+            with httpx.Client(timeout=30.0) as client:
+                resp = client.post(f"{base}/api/chat", json=payload)
+            if resp.status_code >= 400:
+                raw = ""
+            else:
+                raw = str(((resp.json().get("message") or {}).get("content")) or "").strip()
+        if raw:
             parsed = json.loads(raw)
             if isinstance(parsed, dict):
                 title = sanitize_memory_text(str(parsed.get("title") or title)[:100])
